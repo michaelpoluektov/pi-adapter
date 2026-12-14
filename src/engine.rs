@@ -350,7 +350,7 @@ fn infer_stderr_stage(line: &str) -> Option<&'static str> {
         Some("experts")
     } else if line.starts_with("experts:") {
         Some("pack")
-    } else if line.contains("packed S8") {
+    } else if line.contains(", packed S8 ") {
         Some("mtp")
     } else {
         None
