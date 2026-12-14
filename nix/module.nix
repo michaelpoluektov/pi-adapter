@@ -84,6 +84,10 @@ let
 
   sliceName = lib.removeSuffix ".slice" cfg.slice;
 
+  isHomePath = path: lib.hasPrefix "/home/" path || lib.hasPrefix "/root/" path;
+  modelDir = builtins.dirOf cfg.modelPath;
+  useDefaultCacheDir = cfg.cacheDir == "/var/cache/qwen4-harness";
+
   memoryPolicyConfig =
     lib.optionalAttrs (cfg.memoryMax != null) {
       MemoryMax = cfg.memoryMax;
@@ -362,10 +366,13 @@ in
     ]
     ++ lib.optionals cfg.installPi [ cfg.piPackage ];
 
-    systemd.tmpfiles.rules = [
-      "d ${builtins.dirOf cfg.modelPath} 0755 ${cfg.user} ${cfg.group} -"
-      "d ${cfg.cacheDir} 0750 ${cfg.user} ${cfg.group} -"
-    ];
+    systemd.tmpfiles.rules =
+      lib.optionals (!isHomePath modelDir) [
+        "d ${modelDir} 0755 ${cfg.user} ${cfg.group} -"
+      ]
+      ++ lib.optionals (!useDefaultCacheDir && !isHomePath cfg.cacheDir) [
+        "d ${cfg.cacheDir} 0750 ${cfg.user} ${cfg.group} -"
+      ];
 
     users.users = lib.mkIf (cfg.createUser && cfg.user != "root") {
       ${cfg.user} = {
@@ -413,9 +420,6 @@ in
           "video"
         ];
         ExecStart = "${lib.getExe cfg.package} ${lib.escapeShellArgs harnessArgs}";
-        CacheDirectory = "qwen4-harness";
-        StateDirectory = "qwen4-harness";
-        RuntimeDirectory = "qwen4-harness";
         Restart = "on-failure";
         RestartSec = 5;
         MemoryAccounting = true;
@@ -426,6 +430,12 @@ in
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectControlGroups = true;
+      }
+      // lib.optionalAttrs useDefaultCacheDir {
+        CacheDirectory = "qwen4-harness";
+        CacheDirectoryMode = "0750";
+      }
+      // lib.optionalAttrs (!useDefaultCacheDir) {
         ReadWritePaths = [ cfg.cacheDir ];
       }
       // memoryPolicyConfig

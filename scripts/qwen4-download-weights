@@ -39,7 +39,7 @@ Environment:
   QWEN4_STRATA_BASE         Override Strata weights base URL
   QWEN4_TOKENIZER_BASE      Override tokenizer base URL
 
-Default TARGET_DIR: /var/lib/qwen4
+Default TARGET_DIR: ${XDG_DATA_HOME:-$HOME/.local/share}/qwen4 (or /var/lib/qwen4 as root)
 EOF
 }
 

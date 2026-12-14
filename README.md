@@ -37,11 +37,15 @@ Import `inputs.pi-adapter.nixosModules.default` in your host configuration (and 
 ```nix
 services.qwen4-harness = {
   enable = true;
-  modelPath = "/var/lib/qwen4/Qwen4-35B-A3B-Compact-v3.strata";
-  tokenizerPath = "/var/lib/qwen4/tokenizer.json";
-  plePath = "/var/lib/qwen4/Qwen4-35B-A3B-PLE-Q4.gguf";
-  mtpPath = "/var/lib/qwen4/Qwen4-35B-A3B-MTP.strata";
-  visionPath = "/var/lib/qwen4/Qwen4-35B-A3B-Vision.strata";
+  user = "michael";
+  group = "users";
+  createUser = false;
+
+  modelPath = "/home/michael/.local/share/qwen4/Qwen4-35B-A3B-Compact-v3.strata";
+  tokenizerPath = "/home/michael/.local/share/qwen4/tokenizer.json";
+  plePath = "/home/michael/.local/share/qwen4/Qwen4-35B-A3B-PLE-Q4.gguf";
+  mtpPath = "/home/michael/.local/share/qwen4/Qwen4-35B-A3B-MTP.strata";
+  visionPath = "/home/michael/.local/share/qwen4/Qwen4-35B-A3B-Vision.strata";
 
   poolMib = 18432;
   maxContext = 32768;
@@ -56,10 +60,10 @@ services.qwen4-harness = {
 };
 ```
 
-Run `qwen4-download-weights` once to fetch and SHA-256 verify the checkpoints into `/var/lib/qwen4` (the systemd unit stays dormant via `ConditionPathExists` until the files exist):
+Run `qwen4-download-weights` once (no `sudo` required) to fetch and SHA-256 verify the checkpoints into `~/.local/share/qwen4` (the systemd unit stays dormant via `ConditionPathExists` until the files exist):
 
 ```bash
-sudo qwen4-download-weights /var/lib/qwen4
+qwen4-download-weights
 sudo systemctl start qwen4-harness
 ```
 
