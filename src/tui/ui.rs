@@ -113,7 +113,9 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
 }
 
 /// Renders a single-row progress/context bar that seamlessly inherits `Color::Reset`
-/// on unfilled cells and uses crisp inverted contrast only under filled label cells.
+/// on unfilled cells (using a clean `─` hairline track rather than `░` shade blocks,
+/// which terminals like Ghostty alpha-blend into a tinted rectangle that clashes with
+/// the untinted label cells) and uses inverted contrast only under filled label cells.
 fn render_bar_row(buf: &mut Buffer, area: Rect, ratio: f64, label: &str, fill_color: Color) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -142,6 +144,7 @@ fn render_bar_row(buf: &mut Buffer, area: Rect, ratio: f64, label: &str, fill_co
         let x = area.x + i as u16;
         let is_filled = i < filled;
         let cell = &mut buf[(x, y)];
+        cell.reset();
         if label_len > 0 && i >= label_start && i < label_end {
             let mut ch_buf = [0u8; 4];
             let s = label_chars[i - label_start].encode_utf8(&mut ch_buf);
@@ -165,7 +168,7 @@ fn render_bar_row(buf: &mut Buffer, area: Rect, ratio: f64, label: &str, fill_co
             cell.set_symbol("█");
             cell.set_style(Style::default().fg(fill_color).bg(Color::Reset));
         } else {
-            cell.set_symbol("░");
+            cell.set_symbol("─");
             cell.set_style(Style::default().fg(Color::DarkGray).bg(Color::Reset));
         }
     }

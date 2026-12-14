@@ -526,6 +526,17 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
         })
         .unwrap();
     let startup_buf = terminal.backend().buffer();
+    let startup_top_row = buffer_row_text(startup_buf, 0);
+    assert!(
+        startup_top_row.contains("ctx 0/32.8k (0%)"),
+        "expected empty ctx label on top row: {startup_top_row:?}"
+    );
+    for shade in ['░', '▒', '▓'] {
+        assert!(
+            !startup_top_row.contains(shade),
+            "empty ctx bar must not use shade block {shade:?} (causes bg tint mismatch in Ghostty): {startup_top_row:?}"
+        );
+    }
     for y in 0..startup_buf.area.height {
         for x in 0..startup_buf.area.width {
             let cell = &startup_buf[(x, y)];

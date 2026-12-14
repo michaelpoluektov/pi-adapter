@@ -213,6 +213,10 @@ pub struct DaemonArgs {
     #[arg(long = "checkpoint-interval", default_value_t = 4096)]
     pub checkpoint_interval: usize,
 
+    /// Maximum Qwen4 tokens allowed per tool output before middle-truncation (0 = unlimited)
+    #[arg(long = "max-tool-output-tokens", default_value_t = 2048)]
+    pub max_tool_output_tokens: usize,
+
     /// Load model weights immediately on startup instead of waiting for a lease/request
     #[arg(long = "eager-load", default_value_t = false)]
     pub eager_load: bool,

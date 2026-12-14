@@ -129,6 +129,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     let harness_cfg = HarnessConfig {
         model_id: args.model_id,
         default_effort: args.default_effort,
+        max_tool_output_tokens: args.max_tool_output_tokens,
         default_spec: if args.mtp.is_some() && args.spec > 0 {
             1
         } else {

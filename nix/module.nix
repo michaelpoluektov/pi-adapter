@@ -54,6 +54,8 @@ let
     (toString cfg.cacheMaxGib)
     "--checkpoint-interval"
     (toString cfg.checkpointIntervalTokens)
+    "--max-tool-output-tokens"
+    (toString cfg.maxToolOutputTokens)
     "--ram-headroom-mib"
     (toString cfg.ramHeadroomMib)
     "--required-ram-mib"
@@ -307,6 +309,12 @@ in
       type = lib.types.ints.positive;
       default = 4096;
       description = "Auto-checkpoint interval in tokens during long tool loops.";
+    };
+
+    maxToolOutputTokens = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 2048;
+      description = "Maximum Qwen4 tokens allowed per tool output before middle-truncation (`--max-tool-output-tokens`; 0 disables capping).";
     };
 
     eagerLoad = lib.mkOption {

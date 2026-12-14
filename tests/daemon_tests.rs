@@ -874,3 +874,121 @@ done
     assert_eq!(ms.get("used_mib").map(String::as_str), Some("1000"));
     eng.close();
 }
+
+#[tokio::test]
+async fn daemon_enforces_max_tool_output_tokens_on_delta_turns() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+
+    let mut t1 = tok.encode_data("reading");
+    t1.push(tok.id_think_end());
+    t1.push(tok.id_tool_call_start());
+    t1.extend(tok.encode_data("\n<function=bash>\n<parameter=command>\ncat big.log\n</parameter>\n</function>\n"));
+    t1.push(tok.id_tool_call_end());
+    t1.push(tok.id_im_end());
+
+    let mut t2 = tok.encode_data("summarizing");
+    t2.push(tok.id_think_end());
+    t2.extend(tok.encode_data("Saw capped output."));
+    t2.push(tok.id_im_end());
+
+    let eng = FakeEngine::new(tok.clone(), vec![t1, t2]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let cap = 320usize;
+    let svc = ResponsesService::new(
+        eng.clone(),
+        None,
+        tok.clone(),
+        store.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".to_string(),
+            max_tool_output_tokens: cap,
+            ..HarnessConfig::default()
+        },
+    );
+    let (base, srv_handle) = spawn_test_server(svc).await;
+    let client = reqwest::Client::new();
+
+    // /health advertises configured max_tool_output_tokens
+    let health: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["max_tool_output_tokens"].as_u64(), Some(cap as u64));
+
+    // Turn 1: triggers tool call
+    let r1: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "qwen4-test",
+            "input": "dump big.log",
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r1_id = r1["id"].as_str().unwrap().to_string();
+    let call_id = r1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "function_call")
+        .unwrap()["call_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    eng.clear_ops();
+
+    // Turn 2: feed a 4,000-byte (4,000 mini_byte token) tool output -> daemon caps <= 320 tokens
+    let mut big_out = String::new();
+    for i in 1..=100 {
+        big_out.push_str(&format!("ROW_{i:03}: 0123456789abcdef0123456789abcdef\n"));
+    }
+    big_out.push_str("EXIT_CODE=1");
+
+    let r2: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "qwen4-test",
+            "previous_response_id": r1_id,
+            "input": [{ "type": "function_call_output", "call_id": call_id, "output": big_out }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["status"], "completed");
+
+    // Delta prefill must be capped strictly near `cap` (not 4,000+)!
+    let prefill_n = eng
+        .ops()
+        .into_iter()
+        .find_map(|op| match op {
+            FakeOp::Prefill(n) => Some(n),
+            _ => None,
+        })
+        .expect("expected delta prefill");
+    assert!(
+        prefill_n <= cap + 32,
+        "expected capped delta prefill <= {}, got {prefill_n}",
+        cap + 32
+    );
+
+    let full_decoded = tok.decode(&eng.tokens(), false);
+    assert!(full_decoded.contains("ROW_001:"));
+    assert!(full_decoded.contains("EXIT_CODE=1"));
+    assert!(full_decoded.contains("tool output capped at 320 tokens"));
+
+    srv_handle.abort();
+    store.close();
+}

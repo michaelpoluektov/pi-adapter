@@ -13,7 +13,7 @@
 - **`chardx daemon` (`chardx serve` / compat binary `qwen4-harness`):**
   - Native Axum HTTP/1.1 + SSE daemon exposing stateful `POST /v1/responses`, `GET`/`HEAD`/`DELETE /v1/responses/{id}`, `GET /v1/models`, `GET /health`, and session-leased engine residency (`GET /v1/engine/status`, `GET /v1/engine/progress` SSE, `POST /v1/engine/leases`, `DELETE /v1/engine/leases/{client_id}`, `POST /v1/engine/unload`).
   - Spawns `qwen4-engine --serve` (direct `/dev/kfd` + HSA AQL zero-ROCm runtime) lazily when a session holds a lease or a request arrives. Performs a `/proc/meminfo` pre-flight check before loading (returning HTTP `507 insufficient_memory` with exact shortfall details), streams byte-accurate `LOAD_PROGRESS <stage> <done_bytes> <total_bytes>` updates over `/v1/engine/progress` SSE (gracefully falling back to stage hints + elapsed display on older engines), and flushes dirty KV/GDN checkpoints before unloading after the last lease closes.
-  - Uses native Rust HuggingFace `tokenizers` (`fancy-regex`, zero C `onig`) with strict `allow_special=false` anti-injection on untrusted data text, Qwen4 prompt/delta framing, and token-ID-aware `<think>`/`<tool_call>` streaming parser.
+  - Uses native Rust HuggingFace `tokenizers` (`fancy-regex`, zero C `onig`) with strict `allow_special=false` anti-injection on untrusted data text, Qwen4 prompt/delta framing, a deterministic per-tool-output exact token cap (`--max-tool-output-tokens`, default `2048` tokens / ~6.25% of 32K context, middle-truncating ~40% head + ~60% tail on clean UTF-8/line boundaries; `0` disables), and a token-ID-aware `<think>`/`<tool_call>` streaming parser.
   - Streams live prefill/decode throughput and exact context usage (`used_tokens`, `max_ctx`, `cached_tokens`, `prefill_tps`, `decode_tps`, `live_tps`) via `chardx.metrics` SSE events, `response.metadata`, and `/v1/engine/status`.
   - Manages on-disk checkpoints via SQLite (`index.sqlite`, system `libsqlite3`), append-only `branches/<branch_id>.kv`, and `gdn/<response_id>.gdn` snapshots bounded by an LRU disk quota (`--cache-max-gib`).
 - **`chardx` (`chardx chat` / compat binary `pi-qwen4`):**
@@ -45,6 +45,7 @@ services.qwen4-harness = {
 
   poolMib = 18432;
   maxContext = 32768;
+  maxToolOutputTokens = 2048;
   spec = 3;
   mtpConf = 0.50;
   lookup = 4;
@@ -63,7 +64,7 @@ programs.pi-qwen4 = {
 ## Local Build, Tests & Usage
 
 ```bash
-# Run unit and integration tests (26 tests; bounded compile parallelism)
+# Run unit and integration tests (30 tests; bounded compile parallelism)
 CARGO_BUILD_JOBS=2 cargo test
 
 # Build stripped release binary

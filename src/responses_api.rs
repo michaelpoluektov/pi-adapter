@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::engine::{DecodeOptions, EngineClient, EngineError};
 use crate::manager::{EngineManager, EngineStatusPayload, LiveMetricsSnapshot, LoadProgressSnapshot, ManagerError};
 use crate::qwen4_format::{
-    ParsedToolCall, Qwen4StreamParser, StreamEvent, encode_delta_prompt, encode_full_prompt,
-    normalize_effort,
+    DEFAULT_MAX_TOOL_OUTPUT_TOKENS, ParsedToolCall, Qwen4StreamParser, StreamEvent,
+    encode_delta_prompt, encode_full_prompt, normalize_effort,
 };
 use crate::state_store::{CommitParams, StateStore, StoreError};
 use crate::tokenizer::Qwen4Tokenizer;
@@ -75,6 +75,7 @@ pub struct HarnessConfig {
     pub model_id: String,
     pub default_effort: String,
     pub default_max_output_tokens: usize,
+    pub max_tool_output_tokens: usize,
     pub default_temperature: f64,
     pub default_top_p: f64,
     pub default_top_k: usize,
@@ -88,6 +89,7 @@ impl Default for HarnessConfig {
             model_id: "qwen4-35b-a3b-compact".to_string(),
             default_effort: "high".to_string(),
             default_max_output_tokens: 8192,
+            max_tool_output_tokens: DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
             default_temperature: 1.0,
             default_top_p: 0.95,
             default_top_k: 20,
@@ -266,6 +268,7 @@ impl ResponsesService {
                 "created": now_unix_secs(),
                 "owned_by": "local",
                 "context_window": info.max_ctx,
+                "max_tool_output_tokens": self.cfg.max_tool_output_tokens,
                 "spec": info.spec,
                 "vision": info.images,
             }]
@@ -298,6 +301,7 @@ impl ResponsesService {
             "engine_loaded": loaded,
             "engine": self.engine_status(),
             "max_ctx": info.max_ctx,
+            "max_tool_output_tokens": self.cfg.max_tool_output_tokens,
             "spec": info.spec,
             "hot_response_id": self.store.hot_response_id(),
             "disk_cache_bytes": self.store.disk_usage_bytes(),
@@ -517,6 +521,7 @@ impl ResponsesService {
                     tools,
                     effort,
                     img_tmpdir,
+                    self.cfg.max_tool_output_tokens,
                 )
                 .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
                 (enc, 0usize)
@@ -533,11 +538,21 @@ impl ResponsesService {
                     eff,
                     p.ended_with_im_end,
                     img_tmpdir,
+                    self.cfg.max_tool_output_tokens,
                 )
                 .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
                 (enc, p.pos)
             }
         };
+
+        for ev in &enc.truncated_tool_outputs {
+            log::info!(
+                "Capped tool output on {resp_id}: {} -> {} tokens (limit={})",
+                ev.original_tokens,
+                ev.truncated_tokens,
+                ev.limit_tokens
+            );
+        }
 
         if enc.token_ids.is_empty() {
             return Err(ApiError::new(

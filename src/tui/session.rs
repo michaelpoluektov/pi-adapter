@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::client::ClientToolCall;
+use crate::qwen4_format::DEFAULT_MAX_TOOL_OUTPUT_TOKENS;
 
 pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
@@ -48,6 +49,7 @@ pub struct SessionState {
     pub model_id: String,
     pub context_window: usize,
     pub max_tokens: usize,
+    pub max_tool_output_tokens: usize,
     pub thinking_level: String,
     pub system_prompt: String,
     pub tools: Vec<Value>,
@@ -68,6 +70,7 @@ impl SessionState {
             model_id,
             context_window,
             max_tokens,
+            max_tool_output_tokens: DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
             thinking_level,
             system_prompt,
             tools,
@@ -191,8 +194,20 @@ impl SessionState {
     /// when `resumable_prev_id` is `Some` and delta items exist after the last assistant turn.
     pub fn build_request_payload(&self, resumable_prev_id: Option<&str>) -> Value {
         let full_input = self.build_full_input();
-        let est_chars: usize = full_input.iter().map(|v| v.to_string().len()).sum();
-        let est_input_tokens = est_chars.div_ceil(4);
+        let est_input_tokens: usize = full_input
+            .iter()
+            .map(|item| {
+                let est = item.to_string().len().div_ceil(4);
+                let is_tool = item.get("type").and_then(|v| v.as_str())
+                    == Some("function_call_output")
+                    || item.get("role").and_then(|v| v.as_str()) == Some("tool");
+                if is_tool && self.max_tool_output_tokens > 0 {
+                    est.min(self.max_tool_output_tokens)
+                } else {
+                    est
+                }
+            })
+            .sum();
         let clamped_max_out =
             clamp_max_output_tokens(self.context_window, self.max_tokens, est_input_tokens);
 
@@ -510,5 +525,32 @@ mod tests {
         let p_pos = prompt_txt.find("<previous-summary>").unwrap();
         assert!(c_pos < p_pos);
         assert!(prompt_txt.contains("NEW conversation messages to incorporate"));
+    }
+
+    #[test]
+    fn large_tool_outputs_do_not_over_clamp_max_output_tokens() {
+        let mut s = SessionState::new(
+            "qwen4-35b-a3b-compact".into(),
+            32768,
+            8192,
+            "medium".into(),
+            "SYS".into(),
+            vec![],
+        );
+        s.entries.push(SessionEntry::User { text: "inspect".into() });
+        // 4 x 40 KiB tool outputs would look like ~40K tokens uncapped, choking max_output_tokens
+        // to 16 if SessionState ignored the daemon's 2048-token per-tool cap.
+        let huge = "x".repeat(40_000);
+        for i in 0..4 {
+            s.entries.push(SessionEntry::ToolResult {
+                call_id: format!("call_{i}"),
+                tool_name: "read".into(),
+                output_value: Value::String(huge.clone()),
+                display_text: huge.clone(),
+                is_error: false,
+            });
+        }
+        let req = s.build_request_payload(None);
+        assert_eq!(req["max_output_tokens"].as_u64(), Some(8192));
     }
 }
