@@ -1,0 +1,1350 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, header};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::style::Color;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+
+use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient};
+use chardx::config::ChatArgs;
+use chardx::engine::{
+    DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, EngineLaunchConfig,
+    LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine,
+};
+use chardx::manager::{EngineManager, EngineManagerOptions, LoadProgressSnapshot, MemoryCheck};
+use chardx::responses_api::{HarnessConfig, ResponsesService};
+use chardx::server::build_router;
+use chardx::state_store::{CommitParams, StateStore, StoreError};
+use chardx::tokenizer::Qwen4Tokenizer;
+use chardx::tools::gate::describe_tool_call;
+use chardx::tools::{SessionToolEnv, execute_tool};
+use chardx::tui::session::{NoticeLevel, SessionEntry};
+use chardx::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
+use chardx::tui::{HELP_TEXT, run_headless_print};
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+enum FakeOp {
+    Prefill(usize),
+    Decode(usize),
+    SlotReset(usize),
+    GdnSave(String, usize),
+    GdnLoad(String, usize),
+    KvSave(String, usize, usize),
+    KvLoad(String, usize),
+}
+
+struct FakeState {
+    pos: usize,
+    tokens: Vec<u32>,
+    reply_scripts: VecDeque<Vec<u32>>,
+    ops: Vec<FakeOp>,
+}
+
+struct FakeEngine {
+    tok: Qwen4Tokenizer,
+    info: EngineInfo,
+    fingerprint: String,
+    state: Mutex<FakeState>,
+}
+
+impl FakeEngine {
+    fn new(tok: Qwen4Tokenizer, scripts: Vec<Vec<u32>>) -> Arc<Self> {
+        Arc::new(Self {
+            tok,
+            info: EngineInfo {
+                max_ctx: 8192,
+                kv_pages: 128,
+                spec: "mtp".to_string(),
+                images: true,
+                model: "fake".to_string(),
+            },
+            fingerprint: "fakehash01234567".to_string(),
+            state: Mutex::new(FakeState {
+                pos: 0,
+                tokens: Vec::new(),
+                reply_scripts: scripts.into_iter().collect(),
+                ops: Vec::new(),
+            }),
+        })
+    }
+
+    fn ops(&self) -> Vec<FakeOp> {
+        self.state.lock().unwrap().ops.clone()
+    }
+
+    fn clear_ops(&self) {
+        self.state.lock().unwrap().ops.clear();
+    }
+
+    fn tokens(&self) -> Vec<u32> {
+        self.state.lock().unwrap().tokens.clone()
+    }
+}
+
+impl EngineClient for FakeEngine {
+    fn info(&self) -> EngineInfo {
+        self.info.clone()
+    }
+
+    fn model_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    fn prefill(
+        &self,
+        _slot: usize,
+        ids: &[u32],
+        _images: &[String],
+        on_progress: Option<&mut dyn FnMut(PrefillProgress)>,
+        _abort: Option<&Arc<AtomicBool>>,
+    ) -> Result<PrefillResult, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(FakeOp::Prefill(ids.len()));
+        st.tokens.extend_from_slice(ids);
+        st.pos = st.tokens.len();
+        if let Some(cb) = on_progress {
+            cb(PrefillProgress {
+                done: ids.len(),
+                total: ids.len(),
+                tps: 1000.0,
+            });
+        }
+        Ok(PrefillResult {
+            pos: st.pos,
+            ms: 1.0,
+            tps: 1000.0,
+        })
+    }
+
+    fn decode(
+        &self,
+        _slot: usize,
+        max_new: usize,
+        _opts: &DecodeOptions,
+        mut on_token: Option<&mut dyn FnMut(u32)>,
+        _abort: Option<&Arc<AtomicBool>>,
+    ) -> Result<DecodeResult, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        let script = st.reply_scripts.pop_front().unwrap_or_else(|| {
+            let mut v = self.tok.encode_data("plan");
+            v.push(self.tok.id_think_end());
+            v.extend(self.tok.encode_data("ok"));
+            v.push(self.tok.id_im_end());
+            v
+        });
+        let emitted: Vec<u32> = script.into_iter().take(max_new).collect();
+        st.ops.push(FakeOp::Decode(emitted.len()));
+        for &tid in &emitted {
+            st.tokens.push(tid);
+            if let Some(cb) = on_token.as_deref_mut() {
+                cb(tid);
+            }
+        }
+        st.pos = st.tokens.len();
+        let reason = if emitted.last().copied() == Some(self.tok.id_im_end()) {
+            "stop"
+        } else {
+            "length"
+        };
+        Ok(DecodeResult {
+            tokens: emitted,
+            finish_reason: reason.to_string(),
+            decode_ms: 10.0,
+            tps: 50.0,
+        })
+    }
+
+    fn slot_reset(&self, slot: usize) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        st.ops.push(FakeOp::SlotReset(slot));
+        st.tokens.clear();
+        st.pos = 0;
+        Ok(())
+    }
+
+    fn gdn_save(&self, _slot: usize, path: &Path) -> Result<(), EngineError> {
+        let mut st = self.state.lock().unwrap();
+        let payload = json!({ "pos": st.pos, "tokens": st.tokens }).to_string();
+        std::fs::write(path, payload.as_bytes()).map_err(|e| EngineError::generic(e.to_string()))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let pos = st.pos;
+        st.ops.push(FakeOp::GdnSave(name, pos));
+        Ok(())
+    }
+
+    fn gdn_load(&self, _slot: usize, path: &Path) -> Result<(), EngineError> {
+        let raw = std::fs::read_to_string(path).map_err(|e| EngineError::generic(e.to_string()))?;
+        let data: Value =
+            serde_json::from_str(&raw).map_err(|e| EngineError::generic(e.to_string()))?;
+        let mut st = self.state.lock().unwrap();
+        st.tokens = data["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        st.pos = data["pos"].as_u64().unwrap() as usize;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let pos = st.pos;
+        st.ops.push(FakeOp::GdnLoad(name, pos));
+        Ok(())
+    }
+
+    fn kv_save(&self, _slot: usize, path: &Path, from_page: usize) -> Result<usize, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        let total_pages = st.pos.div_ceil(64).max(1);
+        let buf = vec![b'K'; total_pages * 4096];
+        std::fs::write(path, &buf).map_err(|e| EngineError::generic(e.to_string()))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        st.ops.push(FakeOp::KvSave(name, from_page, total_pages));
+        Ok(total_pages)
+    }
+
+    fn kv_load(&self, _slot: usize, path: &Path, pages: isize) -> Result<(), EngineError> {
+        let sz = std::fs::metadata(path)
+            .map_err(|e| EngineError::generic(e.to_string()))?
+            .len() as usize;
+        let loaded = if pages > 0 {
+            pages as usize
+        } else {
+            (sz / 4096).max(1)
+        };
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        self.state.lock().unwrap().ops.push(FakeOp::KvLoad(name, loaded));
+        Ok(())
+    }
+
+    fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
+        Ok(HashMap::from([
+            ("total_mib".to_string(), "18432".to_string()),
+            ("used_mib".to_string(), "15000".to_string()),
+            ("untracked_allocs".to_string(), "0".to_string()),
+        ]))
+    }
+
+    fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
+        Ok(HashMap::from([
+            ("loaded".to_string(), "0".to_string()),
+            ("bytes".to_string(), "0".to_string()),
+        ]))
+    }
+
+    fn close(&self) {}
+}
+
+struct TestHttp {
+    addr: String,
+}
+
+impl TestHttp {
+    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> (u16, String) {
+        let stream = TcpStream::connect(&self.addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut b = Request::builder()
+            .method(&method)
+            .uri(path)
+            .header(header::HOST, &self.addr)
+            .header(header::CONNECTION, "close");
+        let bytes = if let Some(val) = body {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(val).unwrap())
+        } else {
+            Bytes::new()
+        };
+        let resp = sender.send_request(b.body(Full::new(bytes)).unwrap()).await.unwrap();
+        let status = resp.status().as_u16();
+        if method == Method::HEAD {
+            return (status, String::new());
+        }
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    async fn get_json(&self, path: &str) -> (u16, Value) {
+        let (st, txt) = self.send(Method::GET, path, None).await;
+        (st, serde_json::from_str(&txt).unwrap_or(Value::Null))
+    }
+
+    async fn post_json(&self, path: &str, body: &Value) -> (u16, Value) {
+        let (st, txt) = self.send(Method::POST, path, Some(body)).await;
+        (st, serde_json::from_str(&txt).unwrap_or(Value::Null))
+    }
+
+    async fn delete_json(&self, path: &str) -> (u16, Value) {
+        let (st, txt) = self.send(Method::DELETE, path, None).await;
+        (st, serde_json::from_str(&txt).unwrap_or(Value::Null))
+    }
+}
+
+async fn spawn_test_server(svc: Arc<ResponsesService>) -> (TestHttp, tokio::task::JoinHandle<()>) {
+    let app = build_router(svc);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (TestHttp { addr }, handle)
+}
+
+fn parse_sse(raw: &str) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    let mut cur_ev = String::new();
+    for line in raw.lines() {
+        if let Some(ev) = line.strip_prefix("event: ") {
+            cur_ev = ev.trim().to_string();
+        } else if let Some(data) = line.strip_prefix("data: ")
+            && let Ok(v) = serde_json::from_str::<Value>(data)
+        {
+            out.push((cur_ev.clone(), v));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let cap = 320usize;
+
+    let mut tool_reply = tok.encode_data("need file");
+    tool_reply.push(tok.id_think_end());
+    tool_reply.push(tok.id_tool_call_start());
+    tool_reply.extend(
+        tok.encode_data("\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"),
+    );
+    tool_reply.push(tok.id_tool_call_end());
+    tool_reply.push(tok.id_im_end());
+
+    let mut final_reply = tok.encode_data("done");
+    final_reply.push(tok.id_think_end());
+    final_reply.extend(tok.encode_data("All good."));
+    final_reply.push(tok.id_im_end());
+
+    let mut branch_reply = tok.encode_data("b2");
+    branch_reply.push(tok.id_think_end());
+    branch_reply.extend(tok.encode_data("Forked!"));
+    branch_reply.push(tok.id_im_end());
+
+    let eng = FakeEngine::new(tok.clone(), vec![tool_reply, final_reply, branch_reply]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(
+        eng.clone(),
+        None,
+        tok.clone(),
+        store.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".to_string(),
+            max_tool_output_tokens: cap,
+            ..HarnessConfig::default()
+        },
+    );
+    let (http, srv_handle) = spawn_test_server(svc).await;
+
+    // /health advertises configured max_tool_output_tokens
+    let (st, health) = http.get_json("/health").await;
+    assert_eq!(st, 200);
+    assert_eq!(health["max_tool_output_tokens"].as_u64(), Some(cap as u64));
+
+    // Chat completions must be rejected (404)
+    let (st, _) = http
+        .post_json("/v1/chat/completions", &json!({"messages": []}))
+        .await;
+    assert_eq!(st, 404);
+
+    // Turn 1 (SSE): reasoning + tool_call + chardx.metrics -> stays hot (no GDN_SAVE)
+    let (st, body_txt) = http
+        .send(
+            Method::POST,
+            "/v1/responses",
+            Some(&json!({
+                "model": "qwen4-test",
+                "instructions": "You are pi.",
+                "input": "list files",
+                "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+                "stream": true
+            })),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let evs = parse_sse(&body_txt);
+    let ev_names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(ev_names.contains(&"response.created"));
+    assert!(ev_names.contains(&"response.reasoning_summary_text.delta"));
+    assert!(ev_names.contains(&"response.function_call_arguments.done"));
+    assert!(ev_names.contains(&"chardx.metrics"));
+    assert_eq!(ev_names.last().copied(), Some("response.completed"));
+
+    let r1 = &evs.last().unwrap().1["response"];
+    let r1_id = r1["id"].as_str().unwrap().to_string();
+    assert_eq!(r1["usage"]["input_tokens_details"]["cached_tokens"], 0);
+    assert!(r1["metadata"]["used_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(r1["metadata"]["max_ctx"].as_u64().unwrap(), 8192);
+    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(_, _))));
+
+    // Turn 2 (hot continuation with oversized 4,000-byte function_call_output):
+    // zero GDN_LOAD, enforces max_tool_output_tokens cap, flushes on user end_turn
+    let call_id = r1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "function_call")
+        .unwrap()["call_id"]
+        .as_str()
+        .unwrap();
+    let mut big_out = String::new();
+    for i in 1..=100 {
+        big_out.push_str(&format!("ROW_{i:03}: 0123456789abcdef0123456789abcdef\n"));
+    }
+    big_out.push_str("EXIT_CODE=1");
+
+    eng.clear_ops();
+    let (st, r2) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "previous_response_id": r1_id,
+                "input": [{"type": "function_call_output", "call_id": call_id, "output": big_out}],
+                "stream": false
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(r2["status"], "completed");
+    let r2_id = r2["id"].as_str().unwrap().to_string();
+    assert!(r2["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
+    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(&r2_id))));
+
+    let prefill_n = eng
+        .ops()
+        .into_iter()
+        .find_map(|op| match op {
+            FakeOp::Prefill(n) => Some(n),
+            _ => None,
+        })
+        .expect("expected delta prefill");
+    assert!(
+        prefill_n <= cap + 32,
+        "expected capped delta prefill <= {}, got {prefill_n}",
+        cap + 32
+    );
+    let full_decoded = tok.decode(&eng.tokens(), false);
+    assert!(full_decoded.contains("ROW_001:"));
+    assert!(full_decoded.contains("EXIT_CODE=1"));
+    assert!(full_decoded.contains("tool output capped at 320 tokens"));
+
+    // Turn 3 (unrelated session resets slot 0, then cold-resume r2 from disk)
+    let (st, _) = http
+        .post_json(
+            "/v1/responses",
+            &json!({"model": "qwen4-test", "input": "unrelated"}),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    eng.clear_ops();
+    let (st, r3) = http
+        .post_json(
+            "/v1/responses",
+            &json!({"model": "qwen4-test", "previous_response_id": r2_id, "input": "now explain"}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        r3["usage"]["input_tokens_details"]["cached_tokens"],
+        r2["metadata"]["slot_pos"]
+    );
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+
+    // HEAD /v1/responses/{id} -> 200 for resumable, 404 for unknown
+    assert_eq!(
+        http.send(Method::HEAD, &format!("/v1/responses/{r2_id}"), None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        http.send(Method::HEAD, "/v1/responses/resp_does_not_exist", None)
+            .await
+            .0,
+        404
+    );
+
+    srv_handle.abort();
+    store.close();
+}
+
+#[test]
+fn uncheckpointed_rewind_and_disk_quota() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let eng = FakeEngine::new(tok, vec![]);
+    let store = StateStore::new(tmp.path(), eng.clone(), 0.0001, 4096).unwrap();
+    store.set_max_cache_bytes_for_test(20_000);
+
+    let (_, b1) = store.prepare_for_request(None).unwrap();
+    eng.prefill(0, &[10, 20, 30], &[], None, None).unwrap();
+    store
+        .commit_response(CommitParams {
+            response_id: "resp_1",
+            parent_id: None,
+            branch_id: &b1,
+            pos: 3,
+            ended_with_im_end: true,
+            delta_tokens: &[10, 20, 30],
+            effort: "high",
+            has_tool_calls: false,
+            response_json: &json!({"id": "resp_1"}),
+        })
+        .unwrap();
+
+    store.prepare_for_request(Some("resp_1")).unwrap();
+    eng.prefill(0, &[40, 50], &[], None, None).unwrap();
+    store
+        .commit_response(CommitParams {
+            response_id: "resp_2",
+            parent_id: Some("resp_1"),
+            branch_id: &b1,
+            pos: 5,
+            ended_with_im_end: true,
+            delta_tokens: &[40, 50],
+            effort: "high",
+            has_tool_calls: true,
+            response_json: &json!({"id": "resp_2"}),
+        })
+        .unwrap();
+    assert!(!store.get_response("resp_2").unwrap().unwrap().gdn_saved);
+
+    store.prepare_for_request(Some("resp_2")).unwrap();
+    eng.prefill(0, &[60, 70], &[], None, None).unwrap();
+    store
+        .commit_response(CommitParams {
+            response_id: "resp_3",
+            parent_id: Some("resp_2"),
+            branch_id: &b1,
+            pos: 7,
+            ended_with_im_end: true,
+            delta_tokens: &[60, 70],
+            effort: "high",
+            has_tool_calls: false,
+            response_json: &json!({"id": "resp_3"}),
+        })
+        .unwrap();
+
+    // Rewind & fork directly from uncheckpointed resp_2 -> loads resp_1 + replays [40, 50]
+    eng.clear_ops();
+    let (parent, b2) = store.prepare_for_request(Some("resp_2")).unwrap();
+    assert_eq!(parent.unwrap().response_id, "resp_2");
+    assert_ne!(b2, b1);
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(n, _) if n.contains("resp_1"))));
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::Prefill(2))));
+    assert_eq!(eng.tokens(), vec![10, 20, 30, 40, 50]);
+
+    assert!(matches!(
+        store.prepare_for_request(Some("resp_missing")),
+        Err(StoreError::NotFound(_))
+    ));
+
+    // Trigger LRU disk quota eviction: tighten quota to 6 KB (each branch .kv is 4096 bytes)
+    // and commit a new branch; oldest inactive branch (b1) must be evicted while active tip survives.
+    store.set_max_cache_bytes_for_test(6_000);
+    std::thread::sleep(Duration::from_millis(5));
+    let (_, b3) = store.prepare_for_request(None).unwrap();
+    eng.prefill(0, &[90, 91], &[], None, None).unwrap();
+    store
+        .commit_response(CommitParams {
+            response_id: "resp_b3",
+            parent_id: None,
+            branch_id: &b3,
+            pos: 2,
+            ended_with_im_end: true,
+            delta_tokens: &[90, 91],
+            effort: "high",
+            has_tool_calls: false,
+            response_json: &json!({"id": "resp_b3"}),
+        })
+        .unwrap();
+
+    assert!(
+        store.disk_usage_bytes() <= 6_000,
+        "disk quota not enforced: {} bytes",
+        store.disk_usage_bytes()
+    );
+    assert!(!store.is_resumable("resp_1"));
+    assert!(!store.is_resumable("resp_3"));
+    assert!(store.is_resumable("resp_b3"));
+    store.close();
+}
+
+#[tokio::test]
+async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let spawned: Arc<Mutex<Vec<Arc<FakeEngine>>>> = Arc::new(Mutex::new(Vec::new()));
+    let avail_mib = Arc::new(Mutex::new(12000u64));
+
+    let spawned_f = Arc::clone(&spawned);
+    let tok_f = tok.clone();
+    let factory = Arc::new(
+        move |_cfg: &EngineLaunchConfig,
+              on_prog: Option<Arc<dyn Fn(LoadProgressUpdate) + Send + Sync>>| {
+            if let Some(cb) = &on_prog {
+                cb(LoadProgressUpdate {
+                    stage: "trunk".to_string(),
+                    done_bytes: 2_000_000_000,
+                    total_bytes: 15_000_000_000,
+                    exact: true,
+                });
+                cb(LoadProgressUpdate {
+                    stage: "experts".to_string(),
+                    done_bytes: 15_000_000_000,
+                    total_bytes: 15_000_000_000,
+                    exact: true,
+                });
+            }
+            let eng = FakeEngine::new(tok_f.clone(), vec![]);
+            spawned_f.lock().unwrap().push(eng.clone());
+            Ok(eng as Arc<dyn EngineClient>)
+        },
+    );
+
+    let avail_r = Arc::clone(&avail_mib);
+    let mem_reader = Arc::new(move || {
+        HashMap::from([
+            ("MemTotal".to_string(), 27698u64),
+            ("MemAvailable".to_string(), *avail_r.lock().unwrap()),
+            ("SwapFree".to_string(), 0u64),
+        ])
+    });
+
+    let cfg = EngineLaunchConfig {
+        engine_bin: "fake".to_string(),
+        model_path: PathBuf::from("/nonexistent/model.strata"),
+        ple_path: None,
+        ple_io: "direct".to_string(),
+        embed_io: "disk".to_string(),
+        mtp_path: None,
+        vision_path: None,
+        pool_mib: 18432,
+        kv_format: "int8".to_string(),
+        max_ctx: 8192,
+        chunk: 1024,
+        spec: 3,
+        mtp_conf: 0.50,
+        lookup: 4,
+        lookup_max_t: 8,
+        extra_args: vec![],
+        env: HashMap::new(),
+    };
+
+    let mgr = EngineManager::new(
+        cfg,
+        EngineManagerOptions {
+            ram_headroom_mib: 1500,
+            required_ram_mib: 17000,
+            lease_grace_s: 0.15,
+            watchdog_interval: Duration::from_millis(40),
+            engine_factory: Some(factory),
+            meminfo_reader: Some(mem_reader),
+            ..EngineManagerOptions::default()
+        },
+    )
+    .unwrap();
+
+    let store = Arc::new(StateStore::new(tmp.path(), mgr.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(
+        mgr.clone(),
+        Some(mgr.clone()),
+        tok,
+        store.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".to_string(),
+            ..HarnessConfig::default()
+        },
+    );
+    let (http, srv_handle) = spawn_test_server(svc).await;
+
+    // 1. Lazy start: not loaded yet, /health works with 0 spawns
+    let (st, h) = http.get_json("/health").await;
+    assert_eq!(st, 200);
+    assert_eq!(h["engine_loaded"], false);
+    assert_eq!(spawned.lock().unwrap().len(), 0);
+
+    // 2. Low RAM -> HTTP 507 with exact shortfall
+    let (st, err) = http
+        .post_json(
+            "/v1/engine/leases",
+            &json!({"client_id": "pi-1", "ttl_s": 60, "load": true}),
+        )
+        .await;
+    assert_eq!(st, 507);
+    assert_eq!(err["error"]["code"], "insufficient_memory");
+    assert_eq!(err["error"]["details"]["shortfall_mib"], 6500);
+    assert_eq!(spawned.lock().unwrap().len(), 0);
+
+    // 3. Free RAM -> Retry succeeds & spawns engine once with load_progress == 100%
+    *avail_mib.lock().unwrap() = 20000;
+    let (st, body) = http
+        .post_json(
+            "/v1/engine/leases",
+            &json!({"client_id": "pi-1", "ttl_s": 60, "load": true}),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["loaded"], true);
+    assert_eq!(body["active_leases"], 1);
+    assert_eq!(body["load_progress"]["state"], "ready");
+    assert_eq!(body["load_progress"]["percent"], 100.0);
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+
+    // Second client shares loaded engine (refcount = 2)
+    let (_, body) = http
+        .post_json(
+            "/v1/engine/leases",
+            &json!({"client_id": "pi-2", "ttl_s": 60, "load": true}),
+        )
+        .await;
+    assert_eq!(body["active_leases"], 2);
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+
+    // Run a turn so there is saved state on disk
+    let (_, r1) = http
+        .post_json(
+            "/v1/responses",
+            &json!({"model": "qwen4-test", "input": "hello"}),
+        )
+        .await;
+    let r1_id = r1["id"].as_str().unwrap().to_string();
+
+    // Release pi-1 -> still loaded
+    let (_, body) = http.delete_json("/v1/engine/leases/pi-1").await;
+    assert_eq!(body["active_leases"], 1);
+    assert_eq!(body["loaded"], true);
+
+    // Release pi-2 -> watchdog unloads after 0.15s grace
+    let _ = http.delete_json("/v1/engine/leases/pi-2").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while mgr.is_loaded() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(!mgr.is_loaded());
+
+    // Heartbeat-only renewal (`load: false`) after unload must NOT reload
+    let (_, body) = http
+        .post_json(
+            "/v1/engine/leases",
+            &json!({"client_id": "pi-1", "ttl_s": 60, "load": false}),
+        )
+        .await;
+    assert_eq!(body["loaded"], false);
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+
+    // Force load under low RAM succeeds
+    *avail_mib.lock().unwrap() = 12000;
+    let (_, body) = http
+        .post_json(
+            "/v1/engine/leases",
+            &json!({"client_id": "pi-3", "ttl_s": 60, "load": true, "force": true}),
+        )
+        .await;
+    assert_eq!(body["loaded"], true);
+    assert_eq!(spawned.lock().unwrap().len(), 2);
+
+    // Resume r1 from disk into the new engine instance!
+    let (_, r2) = http
+        .post_json(
+            "/v1/responses",
+            &json!({"model": "qwen4-test", "previous_response_id": r1_id, "input": "follow up"}),
+        )
+        .await;
+    assert!(r2["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
+    let last_ops = spawned.lock().unwrap().last().unwrap().ops();
+    assert!(last_ops.iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+
+    // Manual POST /v1/engine/unload unloads immediately and clears leases
+    let (_, body) = http.post_json("/v1/engine/unload", &json!({})).await;
+    assert_eq!(body["unloaded"], true);
+    assert_eq!(body["status"]["loaded"], false);
+    assert_eq!(body["status"]["active_leases"], 0);
+
+    srv_handle.abort();
+    mgr.shutdown();
+    store.close();
+}
+
+#[test]
+fn subprocess_engine_parses_load_progress_and_stdio_ipc() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let script_path = tmp.path().join("fake-qwen4-engine.sh");
+    let script = r#"#!/bin/sh
+echo "LOAD_PROGRESS init 0 1000"
+echo "LOAD_PROGRESS trunk 250 1000"
+echo "LOAD_PROGRESS experts 900 1000"
+echo "LOAD_PROGRESS ready 1000 1000"
+echo "INFO model=fake-sh spec=mtp images=1 kv_pages=64 chunk=512 vocab=248320"
+echo "READY 4096 stop"
+while IFS= read -r line; do
+  case "$line" in
+    SLOT_RESET*) echo "OK SLOT_RESET 0" ;;
+    PREFILL*)
+      echo "PP 4 4 2.0 2000.0"
+      echo "PREFILLED 0 4 2.0 2000.0"
+      ;;
+    DECODE*)
+      echo "T 0 100"
+      echo "T 0 248046"
+      echo "DONE 0 2 20.0 stop"
+      ;;
+    MEM_STATS) echo "MEM used_mib=1000 total_mib=18432" ;;
+    QUIT) exit 0 ;;
+    *) echo "ERR unknown: $line" ;;
+  esac
+done
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let cfg = EngineLaunchConfig {
+        engine_bin: script_path.to_string_lossy().into_owned(),
+        model_path: tmp.path().join("dummy.strata"),
+        ple_path: None,
+        ple_io: "direct".into(),
+        embed_io: "disk".into(),
+        mtp_path: None,
+        vision_path: None,
+        pool_mib: 18432,
+        kv_format: "int8".into(),
+        max_ctx: 4096,
+        chunk: 512,
+        spec: 3,
+        mtp_conf: 0.50,
+        lookup: 4,
+        lookup_max_t: 8,
+        extra_args: vec![],
+        env: HashMap::new(),
+    };
+
+    let stages = Arc::new(Mutex::new(Vec::<(String, u64, u64, bool)>::new()));
+    let st_cb = Arc::clone(&stages);
+    let eng = SubprocessEngine::spawn(
+        &cfg,
+        Duration::from_secs(5),
+        Some(Arc::new(move |u| {
+            st_cb
+                .lock()
+                .unwrap()
+                .push((u.stage, u.done_bytes, u.total_bytes, u.exact));
+        })),
+    )
+    .expect("spawn fake subprocess engine");
+
+    assert_eq!(eng.info().max_ctx, 4096);
+    assert_eq!(eng.info().spec, "mtp");
+    assert!(eng.info().images);
+    let recorded = stages.lock().unwrap().clone();
+    assert!(recorded
+        .iter()
+        .any(|(s, d, t, e)| s == "experts" && *d == 900 && *t == 1000 && *e));
+
+    eng.slot_reset(0).unwrap();
+    let mut saw_pp = false;
+    let pf = eng
+        .prefill(
+            0,
+            &[1, 2, 3, 4],
+            &[],
+            Some(&mut |pp| {
+                saw_pp = pp.done == 4 && pp.total == 4;
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(saw_pp);
+    assert_eq!(pf.pos, 4);
+
+    let mut streamed = Vec::new();
+    let dec = eng
+        .decode(
+            0,
+            16,
+            &DecodeOptions::default(),
+            Some(&mut |t| streamed.push(t)),
+            None,
+        )
+        .unwrap();
+    assert_eq!(streamed, vec![100, 248046]);
+    assert_eq!(dec.finish_reason, "stop");
+    let ms = eng.mem_stats().unwrap();
+    assert_eq!(ms.get("used_mib").map(String::as_str), Some("1000"));
+    eng.close();
+}
+
+#[tokio::test]
+async fn all_seven_tools_work_per_pi_spec() {
+    let dir = TempDir::new().unwrap();
+    let env = SessionToolEnv {
+        session_id: "sess-1".into(),
+        provider: "qwen4".into(),
+        model: "qwen4-35b-a3b-compact".into(),
+        reasoning_level: "medium".into(),
+    };
+
+    let w = execute_tool(
+        "write",
+        &json!({ "path": "sub/hello.txt", "content": "line1\nline2\nneedle here\nline4\n" }),
+        dir.path(),
+        &env,
+        None,
+    )
+    .await;
+    assert!(!w.is_error);
+    assert_eq!(w.as_text(), "Successfully wrote to sub/hello.txt");
+
+    let r = execute_tool(
+        "read",
+        &json!({ "path": "sub/hello.txt", "offset": 2, "limit": 2 }),
+        dir.path(),
+        &env,
+        None,
+    )
+    .await;
+    assert!(!r.is_error);
+    assert!(r.as_text().starts_with("line2\nneedle here"));
+    assert!(r.as_text().contains("[2 more lines in file. Use offset=4 to continue.]"));
+
+    let e = execute_tool(
+        "edit",
+        &json!({
+            "path": "sub/hello.txt",
+            "edits": [{ "oldText": "line2", "newText": "LINE_TWO" }]
+        }),
+        dir.path(),
+        &env,
+        None,
+    )
+    .await;
+    assert!(!e.is_error);
+    assert_eq!(e.as_text(), "Successfully replaced 1 block(s) in sub/hello.txt.");
+
+    let g = execute_tool(
+        "grep",
+        &json!({ "pattern": "needle", "context": 1 }),
+        dir.path(),
+        &env,
+        None,
+    )
+    .await;
+    assert!(!g.is_error);
+    assert!(g.as_text().contains("sub/hello.txt:3: needle here"));
+    assert!(g.as_text().contains("sub/hello.txt-2- LINE_TWO"));
+
+    let f = execute_tool("find", &json!({ "pattern": "*.txt" }), dir.path(), &env, None).await;
+    assert!(!f.is_error);
+    assert_eq!(f.as_text(), "sub/hello.txt");
+
+    let l = execute_tool("ls", &json!({}), dir.path(), &env, None).await;
+    assert!(!l.is_error);
+    assert_eq!(l.as_text(), "sub/");
+
+    let b = execute_tool(
+        "bash",
+        &json!({ "command": "echo $PI_MODEL && exit 7" }),
+        dir.path(),
+        &env,
+        None,
+    )
+    .await;
+    assert!(b.is_error);
+    assert!(b.as_text().contains("qwen4-35b-a3b-compact"));
+    assert!(b.as_text().contains("Command exited with code 7"));
+}
+
+#[tokio::test]
+async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+
+    // Turn 1: calls read (auto-approved) AND write (must be blocked in headless mode!)
+    let mut t1 = tok.encode_data("inspecting");
+    t1.push(tok.id_think_end());
+    t1.push(tok.id_tool_call_start());
+    t1.extend(
+        tok.encode_data("\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n"),
+    );
+    t1.push(tok.id_tool_call_end());
+    t1.push(tok.id_tool_call_start());
+    t1.extend(tok.encode_data(
+        "\n<function=write>\n<parameter=path>\n/tmp/should_not_exist_chardx_test\n</parameter>\n<parameter=content>\nboom\n</parameter>\n</function>\n",
+    ));
+    t1.push(tok.id_tool_call_end());
+    t1.push(tok.id_im_end());
+
+    let mut t2 = tok.encode_data("done");
+    t2.push(tok.id_think_end());
+    t2.extend(tok.encode_data("Finished inspection safely."));
+    t2.push(tok.id_im_end());
+
+    let eng = FakeEngine::new(tok.clone(), vec![t1, t2]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(eng, None, tok, store.clone(), HarnessConfig::default());
+
+    let (http, srv) = spawn_test_server(svc).await;
+    let base_v1 = format!("http://{}/v1", http.addr);
+
+    // Verify /v1/engine/progress SSE endpoint streams immediately with consistent {loaded, progress} envelope
+    let client = DaemonClient::new(&base_v1).unwrap();
+    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+    let ph = client.spawn_progress_subscriber(ptx);
+    let first_prog = tokio::time::timeout(Duration::from_secs(2), prx.recv())
+        .await
+        .expect("progress sse recv")
+        .expect("progress event");
+    assert!(first_prog.loaded);
+    assert_eq!(first_prog.progress.state, "ready");
+    ph.abort();
+
+    let args = ChatArgs {
+        url: base_v1,
+        model: "qwen4-35b-a3b-compact".into(),
+        context_window: 32768,
+        max_tokens: 8192,
+        thinking: "medium".into(),
+        tools: "read,bash,edit,write".into(),
+        allow_unconfirmed_writes: false,
+        print: Some("check repo".into()),
+        append_system_prompt: None,
+        lease_ttl_s: 60,
+        heartbeat_ms: 20000,
+    };
+
+    run_headless_print(args, "check repo".into())
+        .await
+        .expect("headless run succeeds");
+
+    assert!(!Path::new("/tmp/should_not_exist_chardx_test").exists());
+
+    srv.abort();
+    store.close();
+}
+
+fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+fn is_emoji_codepoint(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x1F000..=0x1FFFF
+            | 0x2600..=0x27BF
+            | 0x2300..=0x23FF
+            | 0x2B00..=0x2BFF
+            | 0x25B6
+            | 0x25C0
+            | 0x2139
+            | 0xFE0F
+            | 0x200D
+    )
+}
+
+fn base_view<'a>(
+    load_progress: &'a LoadProgressSnapshot,
+    metrics: &'a ClientMetrics,
+    streaming: &'a StreamingView,
+) -> UiViewState<'a> {
+    UiViewState {
+        model_id: "qwen4-35b-a3b-compact",
+        thinking_level: "medium",
+        engine_loaded: true,
+        load_progress,
+        metrics,
+        max_ctx: 32768,
+        entries: &[],
+        streaming,
+        show_thinking: true,
+        scroll_from_bottom: 0,
+        input: "",
+        cursor_chars: 0,
+        modal: None,
+        tick: 0,
+    }
+}
+
+#[test]
+fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
+    let load_prog = LoadProgressSnapshot {
+        state: "loading".into(),
+        stage: "experts".into(),
+        done_bytes: 8_589_934_592,
+        total_bytes: 15_262_613_504,
+        percent: 56.3,
+        exact: true,
+        elapsed_s: 4.1,
+        bytes_per_sec: 2_095_000_000.0,
+        error: None,
+    };
+    let idle_prog = LoadProgressSnapshot::default();
+    let metrics = ClientMetrics {
+        generating: true,
+        phase: "decode".into(),
+        used_tokens: 4200,
+        max_ctx: 32768,
+        cached_tokens: 3900,
+        prefill_done: 300,
+        prefill_total: 300,
+        output_tokens: 42,
+        prefill_tps: 785.0,
+        decode_tps: 35.1,
+        live_tps: 36.8,
+    };
+    let streaming = StreamingView {
+        active: true,
+        reasoning: "checking code".into(),
+        text: "Hello!".into(),
+        active_tool: None,
+    };
+    let idle_stream = StreamingView::default();
+
+    // 1. Narrow (80 cols) and wide (140 cols): context bar + TPS in top row, loading bar below, zero clutter.
+    for width in [80u16, 140u16] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal
+            .draw(|f| {
+                let mut st = base_view(&load_prog, &metrics, &streaming);
+                st.engine_loaded = false;
+                st.tick = 5;
+                render_ui(f, &st);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row = buffer_row_text(buf, 0);
+        let think_pos = top_row
+            .find("think:medium")
+            .unwrap_or_else(|| panic!("missing think:medium in top row at w={width}: {top_row:?}"));
+        let ctx_pos = top_row
+            .find("ctx 4.2k/32.8k (13%)")
+            .unwrap_or_else(|| panic!("missing top ctx gauge at w={width}: {top_row:?}"));
+        let tps_pos = top_row
+            .find("36.8 tok/s")
+            .unwrap_or_else(|| panic!("missing top TPS at w={width}: {top_row:?}"));
+        assert!(think_pos < ctx_pos && ctx_pos < tps_pos);
+
+        let full_text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(full_text.contains("Loading Qwen4 [experts]"));
+        let bottom_rows: String = (24..30).map(|y| buffer_row_text(buf, y)).collect();
+        assert!(!bottom_rows.contains("ctx "));
+        for forbidden in ["Enter:send", "Esc:abort", "Ctrl+T:think", "lease:on", "lease:off"] {
+            assert!(!full_text.contains(forbidden));
+        }
+    }
+
+    // 2. Low-RAM modal when unloaded
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let low_ram = ActiveModal::LowRam {
+        check: MemoryCheck {
+            mem_total_mib: 27699,
+            mem_available_mib: 12000,
+            swap_free_mib: 0,
+            required_mib: 16896,
+            headroom_mib: 1536,
+            threshold_mib: 18432,
+            shortfall_mib: 6432,
+            ok: false,
+        },
+        selected: 0,
+    };
+    terminal
+        .draw(|f| {
+            let mut st = base_view(&idle_prog, &metrics, &idle_stream);
+            st.engine_loaded = false;
+            st.modal = Some(&low_ram);
+            render_ui(f, &st);
+        })
+        .unwrap();
+    let buf_ram = terminal.backend().buffer();
+    let ram_text: String = buf_ram.content.iter().map(|c| c.symbol()).collect();
+    assert!(!ram_text.contains("Model Weight Loading"));
+    assert!(buffer_row_text(buf_ram, 0).contains("unloaded"));
+    assert!(ram_text.contains("Load anyway (ignore RAM check)"));
+
+    // 3. Write-Approval modal
+    let approve = ActiveModal::ApproveTool {
+        prompt: describe_tool_call("bash", &json!({ "command": "cargo test" })),
+    };
+    terminal
+        .draw(|f| {
+            let mut st = base_view(&idle_prog, &metrics, &idle_stream);
+            st.modal = Some(&approve);
+            render_ui(f, &st);
+        })
+        .unwrap();
+    let app_text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(app_text.contains("Approve bash command"));
+    assert!(app_text.contains("$ cargo test"));
+}
+
+#[test]
+fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
+    let idle_prog = LoadProgressSnapshot::default();
+    let idle_metrics = ClientMetrics {
+        max_ctx: 32768,
+        ..ClientMetrics::default()
+    };
+    let idle_stream = StreamingView::default();
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|f| render_ui(f, &base_view(&idle_prog, &idle_metrics, &idle_stream)))
+        .unwrap();
+    let startup_buf = terminal.backend().buffer();
+    let startup_top_row = buffer_row_text(startup_buf, 0);
+    assert!(startup_top_row.contains("ctx 0/32.8k (0%)"));
+    for shade in ['░', '▒', '▓'] {
+        assert!(!startup_top_row.contains(shade));
+    }
+    for y in 0..startup_buf.area.height {
+        for x in 0..startup_buf.area.width {
+            let cell = &startup_buf[(x, y)];
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "startup cell ({x},{y}) {:?} has non-Reset bg {:?}",
+                cell.symbol(),
+                cell.bg
+            );
+        }
+    }
+
+    let entries = vec![
+        SessionEntry::User {
+            text: "inspect project".into(),
+        },
+        SessionEntry::Assistant {
+            response_id: Some("resp_1".into()),
+            reasoning: "planning".into(),
+            text: "Checking files.".into(),
+            tool_calls: ["read", "edit", "write", "bash", "grep", "find", "ls"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ClientToolCall {
+                    fc_id: format!("fc_{i}"),
+                    call_id: format!("call_{i}"),
+                    name: (*name).to_string(),
+                    arguments: r#"{"path":"src/main.rs"}"#.into(),
+                })
+                .collect(),
+            stop_reason: "completed".into(),
+        },
+        SessionEntry::ToolResult {
+            call_id: "call_0".into(),
+            tool_name: "read".into(),
+            output_value: json!("ok"),
+            display_text: "ok".into(),
+            is_error: false,
+        },
+        SessionEntry::tool_error("call_3", "bash", "err"),
+        SessionEntry::Compaction {
+            summary: "Goal: polish TUI".into(),
+        },
+        SessionEntry::Notice {
+            text: HELP_TEXT.into(),
+            level: NoticeLevel::Info,
+        },
+    ];
+
+    let tool_stream = StreamingView {
+        active: true,
+        reasoning: String::new(),
+        text: String::new(),
+        active_tool: Some("bash".into()),
+    };
+    let mut tall_term = Terminal::new(TestBackend::new(110, 60)).unwrap();
+    tall_term
+        .draw(|f| {
+            let mut st = base_view(&idle_prog, &idle_metrics, &tool_stream);
+            st.entries = &entries;
+            st.tick = 2;
+            render_ui(f, &st);
+        })
+        .unwrap();
+
+    let rendered: String = tall_term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    for ch in rendered.chars() {
+        assert!(
+            !is_emoji_codepoint(ch),
+            "found emoji codepoint U+{:04X} ({ch:?}) in rendered TUI",
+            ch as u32
+        );
+    }
+    for expected in [
+        "› read",
+        "~ edit",
+        "+ write",
+        "$ bash",
+        "/ grep",
+        "? find",
+        "≡ ls",
+        "$ running bash",
+        "Keybindings:",
+        "Shift+Enter / Alt+Enter",
+        "/compact",
+        "!<cmd>",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing expected rendered text {expected:?}"
+        );
+    }
+}

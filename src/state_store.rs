@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::engine::{EngineClient, EngineError};
+use crate::util::rand_hex;
 
 pub const KV_PAGE_TOKENS: usize = 64;
 
@@ -55,11 +55,8 @@ pub struct ResponseNode {
     pub gdn_path: Option<String>,
     pub delta_tokens: Vec<u32>,
     pub effort: String,
-    pub has_tool_calls: bool,
-    pub model_hash: String,
     pub response_json: Option<Value>,
     pub created_at: f64,
-    pub last_used_at: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,9 +65,6 @@ pub struct BranchRecord {
     pub kv_path: String,
     pub kv_saved_pos: usize,
     pub kv_saved_pages: usize,
-    pub tip_response_id: Option<String>,
-    pub model_hash: String,
-    pub last_used_at: f64,
 }
 
 pub struct CommitParams<'a> {
@@ -89,13 +83,11 @@ struct StoreInner {
     db: Connection,
     hot_response_id: Option<String>,
     hot_branch_id: Option<String>,
-    hot_pos: usize,
     hot_dirty: bool,
     max_cache_bytes: u64,
 }
 
 pub struct StateStore {
-    root: PathBuf,
     branches_dir: PathBuf,
     gdn_dir: PathBuf,
     engine: Arc<dyn EngineClient>,
@@ -128,7 +120,7 @@ impl StateStore {
         max_cache_gib: f64,
         checkpoint_interval_tokens: usize,
     ) -> Result<Self, StoreError> {
-        let root = cache_dir.as_ref().to_path_buf();
+        let root = cache_dir.as_ref();
         let branches_dir = root.join("branches");
         let gdn_dir = root.join("gdn");
         std::fs::create_dir_all(&branches_dir).map_err(|e| StoreError::Io(e.to_string()))?;
@@ -142,7 +134,6 @@ impl StateStore {
         Self::purge_mismatched_model_rows(&db, &model_hash)?;
 
         Ok(Self {
-            root,
             branches_dir,
             gdn_dir,
             engine,
@@ -152,7 +143,6 @@ impl StateStore {
                 db,
                 hot_response_id: None,
                 hot_branch_id: None,
-                hot_pos: 0,
                 hot_dirty: false,
                 max_cache_bytes,
             }),
@@ -163,16 +153,8 @@ impl StateStore {
         self.inner.lock().unwrap().max_cache_bytes = bytes;
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn hot_response_id(&self) -> Option<String> {
         self.inner.lock().unwrap().hot_response_id.clone()
-    }
-
-    pub fn hot_pos(&self) -> usize {
-        self.inner.lock().unwrap().hot_pos
     }
 
     fn init_schema(db: &Connection) -> Result<(), StoreError> {
@@ -211,10 +193,11 @@ impl StateStore {
     }
 
     fn purge_mismatched_model_rows(db: &Connection, model_hash: &str) -> Result<(), StoreError> {
-        {
-            let mut stmt = db.prepare(
-                "SELECT gdn_path FROM responses WHERE model_hash != ?1 AND gdn_path IS NOT NULL",
-            )?;
+        for sql in [
+            "SELECT gdn_path FROM responses WHERE model_hash != ?1 AND gdn_path IS NOT NULL",
+            "SELECT kv_path FROM branches WHERE model_hash != ?1",
+        ] {
+            let mut stmt = db.prepare(sql)?;
             let paths: Vec<String> = stmt
                 .query_map(params![model_hash], |r| r.get(0))?
                 .filter_map(Result::ok)
@@ -223,18 +206,14 @@ impl StateStore {
                 unlink_quiet(Some(&p));
             }
         }
-        {
-            let mut stmt = db.prepare("SELECT kv_path FROM branches WHERE model_hash != ?1")?;
-            let paths: Vec<String> = stmt
-                .query_map(params![model_hash], |r| r.get(0))?
-                .filter_map(Result::ok)
-                .collect();
-            for p in paths {
-                unlink_quiet(Some(&p));
-            }
-        }
-        db.execute("DELETE FROM responses WHERE model_hash != ?1", params![model_hash])?;
-        db.execute("DELETE FROM branches WHERE model_hash != ?1", params![model_hash])?;
+        db.execute(
+            "DELETE FROM responses WHERE model_hash != ?1",
+            params![model_hash],
+        )?;
+        db.execute(
+            "DELETE FROM branches WHERE model_hash != ?1",
+            params![model_hash],
+        )?;
         Ok(())
     }
 
@@ -251,11 +230,8 @@ impl StateStore {
             gdn_path: row.get("gdn_path")?,
             delta_tokens: serde_json::from_str(&delta_str).unwrap_or_default(),
             effort: row.get("effort")?,
-            has_tool_calls: row.get::<_, i64>("has_tool_calls")? != 0,
-            model_hash: row.get("model_hash")?,
             response_json: resp_str.and_then(|s| serde_json::from_str(&s).ok()),
             created_at: row.get("created_at")?,
-            last_used_at: row.get("last_used_at")?,
         })
     }
 
@@ -265,9 +241,6 @@ impl StateStore {
             kv_path: row.get("kv_path")?,
             kv_saved_pos: row.get::<_, i64>("kv_saved_pos")? as usize,
             kv_saved_pages: row.get::<_, i64>("kv_saved_pages")? as usize,
-            tip_response_id: row.get("tip_response_id")?,
-            model_hash: row.get("model_hash")?,
-            last_used_at: row.get("last_used_at")?,
         })
     }
 
@@ -276,14 +249,15 @@ impl StateStore {
         db: &Connection,
         response_id: &str,
     ) -> Result<Option<ResponseNode>, StoreError> {
-        let node = db
+        Ok(db
             .query_row(
-                "SELECT * FROM responses WHERE response_id = ?1 AND model_hash = ?2",
+                "SELECT response_id, parent_id, branch_id, pos, ended_with_im_end,
+                        gdn_saved, gdn_path, delta_tokens_json, effort, response_json, created_at
+                 FROM responses WHERE response_id = ?1 AND model_hash = ?2",
                 params![response_id, self.model_hash],
                 Self::row_to_node,
             )
-            .optional()?;
-        Ok(node)
+            .optional()?)
     }
 
     fn get_branch_locked(
@@ -291,14 +265,14 @@ impl StateStore {
         db: &Connection,
         branch_id: &str,
     ) -> Result<Option<BranchRecord>, StoreError> {
-        let br = db
+        Ok(db
             .query_row(
-                "SELECT * FROM branches WHERE branch_id = ?1 AND model_hash = ?2",
+                "SELECT branch_id, kv_path, kv_saved_pos, kv_saved_pages
+                 FROM branches WHERE branch_id = ?1 AND model_hash = ?2",
                 params![branch_id, self.model_hash],
                 Self::row_to_branch,
             )
-            .optional()?;
-        Ok(br)
+            .optional()?)
     }
 
     pub fn get_response(&self, response_id: &str) -> Result<Option<ResponseNode>, StoreError> {
@@ -315,8 +289,7 @@ impl StateStore {
             return true;
         }
         self.find_restorable_ancestor_locked(&inner.db, &node)
-            .map(|(anc, _)| anc.is_some())
-            .unwrap_or(false)
+            .is_ok_and(|(anc, _)| anc.is_some())
     }
 
     fn find_restorable_ancestor_locked(
@@ -334,14 +307,15 @@ impl StateStore {
             }
             if n.gdn_saved
                 && let Some(gdn_path) = &n.gdn_path
-                    && Path::new(gdn_path).exists()
-                        && let Some(br) = self.get_branch_locked(db, &n.branch_id)? {
-                            let need_pages = ceil_pages(n.pos);
-                            if br.kv_saved_pages >= need_pages && Path::new(&br.kv_path).exists() {
-                                chain.reverse();
-                                return Ok((Some(n), chain));
-                            }
-                        }
+                && Path::new(gdn_path).exists()
+                && let Some(br) = self.get_branch_locked(db, &n.branch_id)?
+            {
+                let need_pages = ceil_pages(n.pos);
+                if br.kv_saved_pages >= need_pages && Path::new(&br.kv_path).exists() {
+                    chain.reverse();
+                    return Ok((Some(n), chain));
+                }
+            }
             let parent_id = n.parent_id.clone();
             chain.push(n);
             cur = match parent_id {
@@ -353,8 +327,7 @@ impl StateStore {
     }
 
     fn new_branch_locked(&self, db: &Connection) -> Result<BranchRecord, StoreError> {
-        let hex = Uuid::new_v4().simple().to_string();
-        let bid = format!("br_{}", &hex[..16]);
+        let bid = format!("br_{}", rand_hex(8));
         let kv_path = self
             .branches_dir
             .join(format!("{bid}.kv"))
@@ -371,9 +344,6 @@ impl StateStore {
             kv_path,
             kv_saved_pos: 0,
             kv_saved_pages: 0,
-            tip_response_id: None,
-            model_hash: self.model_hash.clone(),
-            last_used_at: now,
         })
     }
 
@@ -381,7 +351,6 @@ impl StateStore {
         let mut inner = self.inner.lock().unwrap();
         inner.hot_response_id = None;
         inner.hot_branch_id = None;
-        inner.hot_pos = 0;
         inner.hot_dirty = false;
     }
 
@@ -407,7 +376,7 @@ impl StateStore {
             inner.hot_dirty = false;
             return Ok(());
         };
-        self.persist_slot_checkpoint_locked(inner, &node, &br)?;
+        self.persist_slot_checkpoint_locked(inner, &node.response_id, node.pos, &br)?;
         inner.hot_dirty = false;
         Ok(())
     }
@@ -415,10 +384,11 @@ impl StateStore {
     fn persist_slot_checkpoint_locked(
         &self,
         inner: &mut StoreInner,
-        node: &ResponseNode,
+        response_id: &str,
+        pos: usize,
         br: &BranchRecord,
     ) -> Result<(), StoreError> {
-        let gdn_path_buf = self.gdn_dir.join(format!("{}.gdn", node.response_id));
+        let gdn_path_buf = self.gdn_dir.join(format!("{response_id}.gdn"));
         let gdn_path = gdn_path_buf.to_string_lossy().into_owned();
         let from_page = if br.kv_saved_pages > 0 && Path::new(&br.kv_path).exists() {
             br.kv_saved_pos / KV_PAGE_TOKENS
@@ -426,7 +396,7 @@ impl StateStore {
             0
         };
 
-        let kv_res = self.engine.kv_save(0, Path::new(&br.kv_path), from_page)?;
+        let total_pages = self.engine.kv_save(0, Path::new(&br.kv_path), from_page)?;
         self.engine.gdn_save(0, &gdn_path_buf)?;
 
         let now = now_unix();
@@ -434,22 +404,16 @@ impl StateStore {
             "UPDATE branches
              SET kv_saved_pos = ?1, kv_saved_pages = ?2, tip_response_id = ?3, last_used_at = ?4
              WHERE branch_id = ?5",
-            params![
-                node.pos as i64,
-                kv_res.total_pages as i64,
-                node.response_id,
-                now,
-                br.branch_id
-            ],
+            params![pos as i64, total_pages as i64, response_id, now, br.branch_id],
         )?;
         inner.db.execute(
             "UPDATE responses
              SET gdn_saved = 1, gdn_path = ?1, last_used_at = ?2
              WHERE response_id = ?3",
-            params![gdn_path, now, node.response_id],
+            params![gdn_path, now, response_id],
         )?;
 
-        self.enforce_disk_quota_locked(inner, &br.branch_id, &node.response_id)?;
+        self.enforce_disk_quota_locked(inner, &br.branch_id, response_id)?;
         Ok(())
     }
 
@@ -477,7 +441,6 @@ impl StateStore {
             let br = self.new_branch_locked(&inner.db)?;
             inner.hot_response_id = None;
             inner.hot_branch_id = Some(br.branch_id.clone());
-            inner.hot_pos = 0;
             inner.hot_dirty = false;
             return Ok((None, br.branch_id));
         };
@@ -488,15 +451,15 @@ impl StateStore {
             )));
         };
 
-        let child_exists: Option<String> = inner
+        let is_fork = inner
             .db
             .query_row(
-                "SELECT response_id FROM responses WHERE parent_id = ?1 AND branch_id = ?2 LIMIT 1",
+                "SELECT 1 FROM responses WHERE parent_id = ?1 AND branch_id = ?2 LIMIT 1",
                 params![parent.response_id, parent.branch_id],
-                |r| r.get(0),
+                |r| r.get::<_, i64>(0),
             )
-            .optional()?;
-        let is_fork = child_exists.is_some();
+            .optional()?
+            .is_some();
 
         if inner.hot_response_id.as_deref() == Some(parent.response_id.as_str()) {
             let target_branch_id = if is_fork {
@@ -548,13 +511,12 @@ impl StateStore {
 
         inner.hot_response_id = Some(parent.response_id.clone());
         inner.hot_branch_id = Some(target_branch_id.clone());
-        inner.hot_pos = parent.pos;
         inner.hot_dirty = false;
         Self::touch_locked(&inner.db, &parent.response_id, &target_branch_id)?;
         Ok((Some(parent), target_branch_id))
     }
 
-    pub fn commit_response(&self, p: CommitParams<'_>) -> Result<ResponseNode, StoreError> {
+    pub fn commit_response(&self, p: CommitParams<'_>) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let now = now_unix();
         let delta_json = serde_json::to_string(p.delta_tokens).unwrap_or_else(|_| "[]".to_string());
@@ -571,10 +533,10 @@ impl StateStore {
                 p.parent_id,
                 p.branch_id,
                 p.pos as i64,
-                if p.ended_with_im_end { 1i64 } else { 0i64 },
+                i64::from(p.ended_with_im_end),
                 delta_json,
                 p.effort,
-                if p.has_tool_calls { 1i64 } else { 0i64 },
+                i64::from(p.has_tool_calls),
                 self.model_hash,
                 resp_json,
                 now,
@@ -586,32 +548,25 @@ impl StateStore {
             params![p.response_id, now, p.branch_id],
         )?;
 
-        let mut node = self
-            .get_response_locked(&inner.db, p.response_id)?
-            .ok_or_else(|| StoreError::Db("Committed response vanished".to_string()))?;
         let br = self
             .get_branch_locked(&inner.db, p.branch_id)?
             .ok_or_else(|| StoreError::Db("Committed branch vanished".to_string()))?;
 
         inner.hot_response_id = Some(p.response_id.to_string());
         inner.hot_branch_id = Some(p.branch_id.to_string());
-        inner.hot_pos = p.pos;
 
         let should_save = (!p.has_tool_calls)
             || (br.kv_saved_pages == 0 && p.parent_id.is_some())
             || (p.pos.saturating_sub(br.kv_saved_pos) >= self.checkpoint_interval_tokens);
 
         if should_save {
-            self.persist_slot_checkpoint_locked(&mut inner, &node, &br)?;
+            self.persist_slot_checkpoint_locked(&mut inner, p.response_id, p.pos, &br)?;
             inner.hot_dirty = false;
-            if let Some(updated) = self.get_response_locked(&inner.db, p.response_id)? {
-                node = updated;
-            }
         } else {
             inner.hot_dirty = true;
         }
 
-        Ok(node)
+        Ok(())
     }
 
     pub fn delete_response(&self, response_id: &str) -> Result<bool, StoreError> {
@@ -637,9 +592,10 @@ impl StateStore {
             if let Ok(entries) = std::fs::read_dir(d) {
                 for entry in entries.flatten() {
                     if let Ok(meta) = entry.metadata()
-                        && meta.is_file() {
-                            total = total.saturating_add(meta.len());
-                        }
+                        && meta.is_file()
+                    {
+                        total = total.saturating_add(meta.len());
+                    }
                 }
             }
         }

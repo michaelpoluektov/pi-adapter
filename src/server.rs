@@ -44,12 +44,43 @@ fn json_response(status: u16, body: Value) -> Response {
     (sc, axum::Json(body)).into_response()
 }
 
+fn api_error_response(err: ApiError) -> Response {
+    json_response(err.status, err.to_body())
+}
+
+fn internal_error_response(msg: impl Into<String>) -> Response {
+    api_error_response(ApiError::new(500, msg, "internal_error"))
+}
+
+fn response_not_found(response_id: &str) -> Response {
+    api_error_response(ApiError::new(
+        404,
+        format!("Response '{response_id}' not found"),
+        "response_not_found",
+    ))
+}
+
+async fn blocking_json<F>(f: F) -> Response
+where
+    F: FnOnce() -> Result<Value, ApiError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(val)) => json_response(200, val),
+        Ok(Err(err)) => api_error_response(err),
+        Err(e) => internal_error_response(e.to_string()),
+    }
+}
+
 fn parse_json_body(bytes: &Bytes) -> Result<Value, ApiError> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(json!({}));
     }
     let val: Value = serde_json::from_slice(bytes).map_err(|e| {
-        ApiError::new(400, format!("Malformed JSON body: {e}"), "invalid_request_error")
+        ApiError::new(
+            400,
+            format!("Malformed JSON body: {e}"),
+            "invalid_request_error",
+        )
     })?;
     if !val.is_object() {
         return Err(ApiError::new(
@@ -81,6 +112,22 @@ async fn handle_engine_status(State(svc): State<Arc<ResponsesService>>) -> Respo
     json_response(200, payload)
 }
 
+struct ReceiverOkStream(mpsc::Receiver<Event>);
+
+impl Stream for ReceiverOkStream {
+    type Item = Result<Event, Infallible>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|opt| opt.map(Ok))
+    }
+}
+
+fn progress_sse_event(loaded: bool, progress: &crate::manager::LoadProgressSnapshot) -> Event {
+    let payload = json!({ "loaded": loaded, "progress": progress });
+    Event::default()
+        .event("engine.progress")
+        .data(payload.to_string())
+}
+
 async fn handle_engine_progress(
     State(svc): State<Arc<ResponsesService>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -89,23 +136,15 @@ async fn handle_engine_progress(
     tokio::spawn(async move {
         let Some(mgr) = svc.manager().cloned() else {
             let snap = svc.engine_status();
-            let data = serde_json::to_string(&snap.load_progress).unwrap_or_else(|_| "{}".into());
             let _ = tx
-                .send(Event::default().event("engine.progress").data(data))
+                .send(progress_sse_event(snap.loaded, &snap.load_progress))
                 .await;
             return;
         };
 
         let mut watch_rx = mgr.subscribe_progress();
         let send_snap = |mgr: &crate::manager::EngineManager| -> Event {
-            let prog = mgr.current_progress();
-            let payload = json!({
-                "loaded": mgr.is_loaded(),
-                "progress": prog,
-            });
-            Event::default()
-                .event("engine.progress")
-                .data(payload.to_string())
+            progress_sse_event(mgr.is_loaded(), &mgr.current_progress())
         };
 
         if tx.send(send_snap(&mgr)).await.is_err() {
@@ -118,49 +157,23 @@ async fn handle_engine_progress(
         loop {
             tokio::select! {
                 res = watch_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    if tx.send(send_snap(&mgr)).await.is_err() {
+                    if res.is_err() || tx.send(send_snap(&mgr)).await.is_err() {
                         break;
                     }
                 }
                 _ = ticker.tick() => {
-                    let cur = mgr.current_progress();
-                    if cur.state == "loading" && tx.send(send_snap(&mgr)).await.is_err() {
+                    if mgr.current_progress().state == "loading"
+                        && tx.send(send_snap(&mgr)).await.is_err()
+                    {
                         break;
                     }
                 }
-                _ = tx.closed() => {
-                    break;
-                }
+                _ = tx.closed() => break,
             }
         }
     });
 
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map_ok();
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-}
-
-trait MapOkExt: Stream + Sized {
-    fn map_ok(self) -> MapOkStream<Self> {
-        MapOkStream(self)
-    }
-}
-
-impl<S: Stream> MapOkExt for S {}
-
-struct MapOkStream<S>(S);
-
-impl<S: Stream + Unpin> Stream for MapOkStream<S> {
-    type Item = Result<S::Item, Infallible>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.0).poll_next(cx) {
-            Poll::Ready(Some(v)) => Poll::Ready(Some(Ok(v))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
+    Sse::new(ReceiverOkStream(rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 async fn handle_acquire_lease(
@@ -169,17 +182,13 @@ async fn handle_acquire_lease(
 ) -> Response {
     let body = match parse_json_body(&body_bytes) {
         Ok(b) => b,
-        Err(e) => return json_response(e.status, e.to_body()),
+        Err(e) => return api_error_response(e),
     };
-    let res = tokio::task::spawn_blocking(move || svc.acquire_lease(&body)).await;
-    match res {
-        Ok(Ok(status)) => json_response(200, serde_json::to_value(status).unwrap_or(Value::Null)),
-        Ok(Err(err)) => json_response(err.status, err.to_body()),
-        Err(e) => json_response(
-            500,
-            ApiError::new(500, e.to_string(), "internal_error").to_body(),
-        ),
-    }
+    blocking_json(move || {
+        svc.acquire_lease(&body)
+            .map(|st| serde_json::to_value(st).unwrap_or(Value::Null))
+    })
+    .await
 }
 
 async fn handle_release_lease(
@@ -189,27 +198,15 @@ async fn handle_release_lease(
 ) -> Response {
     let immediate = qs
         .get("immediate")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    let res = tokio::task::spawn_blocking(move || svc.release_lease(&client_id, immediate)).await;
-    match res {
-        Ok(status) => json_response(200, serde_json::to_value(status).unwrap_or(Value::Null)),
-        Err(e) => json_response(
-            500,
-            ApiError::new(500, e.to_string(), "internal_error").to_body(),
-        ),
-    }
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    blocking_json(move || {
+        Ok(serde_json::to_value(svc.release_lease(&client_id, immediate)).unwrap_or(Value::Null))
+    })
+    .await
 }
 
 async fn handle_unload_engine(State(svc): State<Arc<ResponsesService>>) -> Response {
-    let res = tokio::task::spawn_blocking(move || svc.unload_engine()).await;
-    match res {
-        Ok(val) => json_response(200, val),
-        Err(e) => json_response(
-            500,
-            ApiError::new(500, e.to_string(), "internal_error").to_body(),
-        ),
-    }
+    blocking_json(move || Ok(svc.unload_engine())).await
 }
 
 async fn handle_get_response(
@@ -218,15 +215,7 @@ async fn handle_get_response(
 ) -> Response {
     match svc.get_response_object(&response_id) {
         Some(obj) => json_response(200, obj),
-        None => json_response(
-            404,
-            ApiError::new(
-                404,
-                format!("Response '{response_id}' not found"),
-                "response_not_found",
-            )
-            .to_body(),
-        ),
+        None => response_not_found(&response_id),
     }
 }
 
@@ -255,15 +244,7 @@ async fn handle_delete_response(
             }),
         )
     } else {
-        json_response(
-            404,
-            ApiError::new(
-                404,
-                format!("Response '{response_id}' not found"),
-                "response_not_found",
-            )
-            .to_body(),
-        )
+        response_not_found(&response_id)
     }
 }
 
@@ -318,24 +299,11 @@ async fn handle_create_response(
 ) -> Response {
     let body = match parse_json_body(&body_bytes) {
         Ok(b) => b,
-        Err(e) => return json_response(e.status, e.to_body()),
+        Err(e) => return api_error_response(e),
     };
 
-    let stream_flag = body
-        .get("stream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    if !stream_flag {
-        let res = tokio::task::spawn_blocking(move || svc.create_response(&body, None, None)).await;
-        return match res {
-            Ok(Ok(val)) => json_response(200, val),
-            Ok(Err(err)) => json_response(err.status, err.to_body()),
-            Err(e) => json_response(
-                500,
-                ApiError::new(500, e.to_string(), "internal_error").to_body(),
-            ),
-        };
+    if !body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return blocking_json(move || svc.create_response(&body, None, None)).await;
     }
 
     // Streaming SSE path: wait for the first event before committing 200 text/event-stream headers
@@ -362,18 +330,18 @@ async fn handle_create_response(
             }
         };
 
-        let res = svc.create_response(&body, Some(&mut emit_fn), Some(&abort_worker));
-        if let Err(err) = res {
-            if !emitted_any {
-                let _ = tx.blocking_send(SseMsg::PreStreamError(err));
+        if let Err(err) = svc.create_response(&body, Some(&mut emit_fn), Some(&abort_worker)) {
+            let msg = if !emitted_any {
+                SseMsg::PreStreamError(err)
             } else {
-                let _ = tx.blocking_send(SseMsg::Event("error".to_string(), err.to_body()));
-            }
+                SseMsg::Event("error".to_string(), err.to_body())
+            };
+            let _ = tx.blocking_send(msg);
         }
     });
 
     match rx.recv().await {
-        Some(SseMsg::PreStreamError(err)) => json_response(err.status, err.to_body()),
+        Some(SseMsg::PreStreamError(err)) => api_error_response(err),
         Some(SseMsg::Event(name, val)) => {
             let first = Event::default().event(name).data(val.to_string());
             let stream = AbortOnDropStream {
@@ -384,24 +352,17 @@ async fn handle_create_response(
             };
             Sse::new(stream).into_response()
         }
-        None => json_response(
-            500,
-            ApiError::new(500, "Response stream ended unexpectedly", "internal_error").to_body(),
-        ),
+        None => internal_error_response("Response stream ended unexpectedly"),
     }
 }
 
 async fn handle_not_found(uri: Uri) -> Response {
     let path = uri.path();
-    json_response(
+    api_error_response(ApiError::new(
         404,
-        ApiError::new(
-            404,
-            format!(
-                "Unsupported endpoint '{path}'. Only stateful POST /v1/responses and /v1/engine/* are enabled."
-            ),
-            "not_found",
-        )
-        .to_body(),
-    )
+        format!(
+            "Unsupported endpoint '{path}'. Only stateful POST /v1/responses and /v1/engine/* are enabled."
+        ),
+        "not_found",
+    ))
 }

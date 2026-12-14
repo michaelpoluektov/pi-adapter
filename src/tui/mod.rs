@@ -20,7 +20,6 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
 
 use crate::client::{
     ClientMetrics, ClientToolCall, DaemonClient, LeaseError, ProgressUpdateEvent,
@@ -116,7 +115,7 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
     let tool_defs = tool_definitions_for(&selected_tools);
 
     let client = DaemonClient::new(&args.url)?;
-    let client_id = format!("chardx-{}", Uuid::new_v4());
+    let client_id = format!("chardx-{}", crate::util::new_uuid_v4());
     let mut lease_held = false;
 
     if lease_enabled() {
@@ -360,7 +359,7 @@ impl TuiRuntime {
             args,
             cwd,
             client,
-            client_id: format!("chardx-{}", Uuid::new_v4()),
+            client_id: format!("chardx-{}", crate::util::new_uuid_v4()),
             session,
             tx,
             engine_loaded: false,

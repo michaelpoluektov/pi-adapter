@@ -10,6 +10,8 @@ use crate::manager::{LoadProgressSnapshot, MemoryCheck};
 use crate::tools::gate::ApprovalPrompt;
 use crate::tui::session::{NoticeLevel, SessionEntry};
 
+const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
 #[derive(Debug, Clone)]
 pub enum ActiveModal {
     LowRam {
@@ -46,6 +48,35 @@ pub struct UiViewState<'a> {
     pub tick: u64,
 }
 
+fn reset_bg() -> Style {
+    Style::default().bg(Color::Reset)
+}
+
+fn fg(c: Color) -> Style {
+    Style::default().fg(c).bg(Color::Reset)
+}
+
+fn fg_bold(c: Color) -> Style {
+    fg(c).add_modifier(Modifier::BOLD)
+}
+
+fn fg_italic(c: Color) -> Style {
+    fg(c).add_modifier(Modifier::ITALIC)
+}
+
+fn push_indented(lines: &mut Vec<Line<'static>>, prefix: &str, text: &str, style: Style) {
+    for l in text.lines() {
+        lines.push(Line::from(Span::styled(format!("{prefix}{l}"), style)));
+    }
+}
+
+fn bordered_block(border_color: Color) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(fg(border_color))
+        .style(reset_bg())
+}
+
 /// Crisp, minimal monochrome icon for each tool type (zero Unicode emoji codepoints).
 pub fn tool_icon(name: &str) -> &'static str {
     match name {
@@ -79,8 +110,7 @@ fn fmt_gib_mib(mib: u64) -> String {
 }
 
 fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
+    if s.chars().count() <= max_chars {
         return s.to_string();
     }
     if max_chars <= 1 {
@@ -122,75 +152,63 @@ fn render_bar_row(buf: &mut Buffer, area: Rect, ratio: f64, label: &str, fill_co
     }
     let w = area.width as usize;
     let y = area.y;
-    let filled = ((w as f64) * ratio.clamp(0.0, 1.0)).round() as usize;
-    let filled = filled.min(w);
+    let filled = (((w as f64) * ratio.clamp(0.0, 1.0)).round() as usize).min(w);
 
     let display_label: String = if label.is_empty() {
         String::new()
+    } else if label.chars().count() + 2 <= w {
+        format!(" {label} ")
     } else {
-        let char_len = label.chars().count();
-        if char_len + 2 <= w {
-            format!(" {label} ")
-        } else {
-            label.chars().take(w).collect()
-        }
+        label.chars().take(w).collect()
     };
     let label_chars: Vec<char> = display_label.chars().collect();
     let label_len = label_chars.len();
     let label_start = w.saturating_sub(label_len) / 2;
     let label_end = label_start + label_len;
 
+    let filled_label_style = Style::default()
+        .fg(Color::Black)
+        .bg(fill_color)
+        .add_modifier(Modifier::BOLD);
+
     for i in 0..w {
-        let x = area.x + i as u16;
+        let cell = &mut buf[(area.x + i as u16, y)];
         let is_filled = i < filled;
-        let cell = &mut buf[(x, y)];
         cell.reset();
         if label_len > 0 && i >= label_start && i < label_end {
             let mut ch_buf = [0u8; 4];
-            let s = label_chars[i - label_start].encode_utf8(&mut ch_buf);
-            cell.set_symbol(s);
-            if is_filled {
-                cell.set_style(
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(fill_color)
-                        .add_modifier(Modifier::BOLD),
-                );
+            cell.set_symbol(label_chars[i - label_start].encode_utf8(&mut ch_buf));
+            cell.set_style(if is_filled {
+                filled_label_style
             } else {
-                cell.set_style(
-                    Style::default()
-                        .fg(fill_color)
-                        .bg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
-                );
-            }
+                fg_bold(fill_color)
+            });
         } else if is_filled {
             cell.set_symbol("█");
-            cell.set_style(Style::default().fg(fill_color).bg(Color::Reset));
+            cell.set_style(fg(fill_color));
         } else {
             cell.set_symbol("─");
-            cell.set_style(Style::default().fg(Color::DarkGray).bg(Color::Reset));
+            cell.set_style(fg(Color::DarkGray));
         }
     }
 }
 
 pub fn render_ui(frame: &mut Frame<'_>, st: &UiViewState<'_>) {
     let is_loading = st.load_progress.state == "loading";
-    let input_lines = st.input.split('\n').count().clamp(1, 6) as u16;
-    let input_height = input_lines + 2;
+    let input_height = st.input.split('\n').count().clamp(1, 6) as u16 + 2;
 
     let constraints = if is_loading {
         vec![
-            Constraint::Length(1),            // top header + stretching context bar + TPS
-            Constraint::Length(3),            // prominent weight-loading progress bar
-            Constraint::Min(4),               // chat transcript
-            Constraint::Length(input_height), // prompt input box (no footer clutter)
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Min(4),
+            Constraint::Length(input_height),
         ]
     } else {
         vec![
-            Constraint::Length(1),            // top header + stretching context bar + TPS
-            Constraint::Min(4),               // chat transcript
-            Constraint::Length(input_height), // prompt input box (no footer clutter)
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(input_height),
         ]
     };
 
@@ -236,7 +254,6 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
         Color::Green
     };
 
-    // Concise TPS segment on the right edge (only when actively generating or after a turn).
     let tps_segment: Option<(String, Style)> = if st.streaming.active {
         if m.phase == "prefill" {
             let txt = if m.prefill_tps > 0.0 {
@@ -244,40 +261,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
             } else {
                 " prefilling… ".to_string()
             };
-            Some((
-                txt,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            ))
+            Some((txt, fg_bold(Color::Cyan)))
         } else if m.live_tps > 0.0 || m.decode_tps > 0.0 {
             let live = if m.live_tps > 0.0 {
                 m.live_tps
             } else {
                 m.decode_tps
             };
-            Some((
-                format!(" {live:.1} tok/s "),
-                Style::default()
-                    .fg(Color::Green)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            ))
+            Some((format!(" {live:.1} tok/s "), fg_bold(Color::Green)))
         } else {
-            Some((
-                " prefilling… ".to_string(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            ))
+            Some((" prefilling… ".to_string(), fg_bold(Color::Cyan)))
         }
     } else if m.decode_tps > 0.0 {
-        Some((
-            format!(" {:.1} tok/s ", m.decode_tps),
-            Style::default().fg(Color::Green).bg(Color::Reset),
-        ))
+        Some((format!(" {:.1} tok/s ", m.decode_tps), fg(Color::Green)))
     } else {
         None
     };
@@ -286,23 +282,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
         .as_ref()
         .map(|(s, _)| s.chars().count() as u16)
         .unwrap_or(0);
-    // Reserve 1 trailing col when no TPS badge is shown so the bar aligns cleanly with the right edge.
-    let right_w = if tps_w > 0 { tps_w } else { 1 };
+    let right_w = tps_w.max(1);
 
-    // Brief status only if errored or unloaded (loading uses the dedicated progress bar right below).
     let status_tag: Option<(&str, Style)> = if st.load_progress.state == "error" {
-        Some((
-            "error",
-            Style::default()
-                .fg(Color::Red)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ))
+        Some(("error", fg_bold(Color::Red)))
     } else if !st.engine_loaded && st.load_progress.state != "loading" {
-        Some((
-            "unloaded",
-            Style::default().fg(Color::DarkGray).bg(Color::Reset),
-        ))
+        Some(("unloaded", fg(Color::DarkGray)))
     } else {
         None
     };
@@ -311,7 +296,6 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
     let status_extra_w: u16 = status_tag
         .map(|(txt, _)| 3 + txt.chars().count() as u16)
         .unwrap_or(0);
-    // " chardx · " (10) + status_extra_w + " · " (3) + think_txt + " " (1)
     let fixed_left_w = 10 + status_extra_w + 3 + think_txt.chars().count() as u16 + 1;
     let min_ctx_w = 21u16.min(area.width / 2);
 
@@ -329,39 +313,19 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
         truncate_with_ellipsis(st.model_id, avail_model_w.max(8) as usize)
     };
 
+    let sep = Span::styled(" · ", fg(Color::DarkGray));
     let mut left_spans = vec![
-        Span::styled(
-            " chardx",
-            Style::default()
-                .fg(Color::Cyan)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" · ", Style::default().fg(Color::DarkGray).bg(Color::Reset)),
-        Span::styled(
-            model_display.clone(),
-            Style::default()
-                .fg(Color::Reset)
-                .bg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" chardx", fg_bold(Color::Cyan)),
+        sep.clone(),
+        Span::styled(model_display.clone(), fg_bold(Color::Reset)),
     ];
     if let Some((tag, style)) = status_tag {
-        left_spans.push(Span::styled(
-            " · ",
-            Style::default().fg(Color::DarkGray).bg(Color::Reset),
-        ));
+        left_spans.push(sep.clone());
         left_spans.push(Span::styled(tag, style));
     }
-    left_spans.push(Span::styled(
-        " · ",
-        Style::default().fg(Color::DarkGray).bg(Color::Reset),
-    ));
-    left_spans.push(Span::styled(
-        think_txt,
-        Style::default().fg(Color::DarkGray).bg(Color::Reset),
-    ));
-    left_spans.push(Span::styled(" ", Style::default().bg(Color::Reset)));
+    left_spans.push(sep);
+    left_spans.push(Span::styled(think_txt, fg(Color::DarkGray)));
+    left_spans.push(Span::styled(" ", reset_bg()));
 
     let left_w = (fixed_left_w + model_display.chars().count() as u16).min(area.width);
     let cols = Layout::default()
@@ -373,36 +337,27 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
         ])
         .split(area);
 
-    frame.render_widget(
-        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(Color::Reset)),
-        cols[0],
-    );
+    frame.render_widget(Paragraph::new(Line::from(left_spans)).style(reset_bg()), cols[0]);
 
     let bar_area = cols[1];
     if bar_area.width > 0 {
-        let full_lbl = format!("ctx {}/{} ({:.0}%)", fmt_tokens(used), fmt_tokens(max_ctx), pct);
-        let med_lbl = format!("ctx {}/{}", fmt_tokens(used), fmt_tokens(max_ctx));
-        let short_lbl = format!("ctx {:.0}%", pct);
-        let tiny_lbl = format!("{:.0}%", pct);
         let bw = bar_area.width as usize;
-        let label = if full_lbl.chars().count() <= bw {
-            full_lbl
-        } else if med_lbl.chars().count() <= bw {
-            med_lbl
-        } else if short_lbl.chars().count() <= bw {
-            short_lbl
-        } else if tiny_lbl.chars().count() <= bw {
-            tiny_lbl
-        } else {
-            String::new()
-        };
+        let candidates = [
+            format!("ctx {}/{} ({:.0}%)", fmt_tokens(used), fmt_tokens(max_ctx), pct),
+            format!("ctx {}/{}", fmt_tokens(used), fmt_tokens(max_ctx)),
+            format!("ctx {:.0}%", pct),
+            format!("{:.0}%", pct),
+        ];
+        let label = candidates
+            .into_iter()
+            .find(|c| c.chars().count() <= bw)
+            .unwrap_or_default();
         render_bar_row(frame.buffer_mut(), bar_area, ratio, &label, ctx_color);
     }
 
     if let Some((tps_text, tps_style)) = tps_segment {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(tps_text, tps_style)))
-                .style(Style::default().bg(Color::Reset)),
+            Paragraph::new(Line::from(Span::styled(tps_text, tps_style))).style(reset_bg()),
             cols[2],
         );
     }
@@ -414,36 +369,28 @@ fn render_load_progress(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>)
     let (ratio, label) = if p.exact && p.total_bytes > 0 {
         let r = ((p.done_bytes as f64) / (p.total_bytes as f64)).clamp(0.0, 1.0);
         let speed_gibs = p.bytes_per_sec / (1024.0 * 1024.0 * 1024.0);
-        let lbl = if speed_gibs > 0.01 {
-            format!(
-                "Loading Qwen4 [{}] {:5.1}%  {}/{} GiB  ({:.2} GiB/s, {:.1}s)",
-                p.stage,
-                p.percent,
-                fmt_gib_bytes(p.done_bytes),
-                fmt_gib_bytes(p.total_bytes),
-                speed_gibs,
-                p.elapsed_s
-            )
+        let speed_part = if speed_gibs > 0.01 {
+            format!("{speed_gibs:.2} GiB/s, ")
         } else {
-            format!(
-                "Loading Qwen4 [{}] {:5.1}%  {}/{} GiB  ({:.1}s)",
-                p.stage,
-                p.percent,
-                fmt_gib_bytes(p.done_bytes),
-                fmt_gib_bytes(p.total_bytes),
-                p.elapsed_s
-            )
+            String::new()
         };
+        let lbl = format!(
+            "Loading Qwen4 [{}] {:5.1}%  {}/{} GiB  ({speed_part}{:.1}s)",
+            p.stage,
+            p.percent,
+            fmt_gib_bytes(p.done_bytes),
+            fmt_gib_bytes(p.total_bytes),
+            p.elapsed_s
+        );
         (r, lbl)
     } else {
-        // Smooth indeterminate bounce when running against an older engine without LOAD_PROGRESS
         let phase = ((st.tick % 40) as f64) / 40.0;
         let r = if phase <= 0.5 {
             phase * 2.0
         } else {
             (1.0 - phase) * 2.0
         };
-        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][(st.tick as usize) % 8];
+        let spinner = SPINNER[(st.tick as usize) % SPINNER.len()];
         let lbl = format!(
             "{spinner} Loading Qwen4 weights [{}]…  elapsed {:.1}s",
             p.stage, p.elapsed_s
@@ -451,14 +398,54 @@ fn render_load_progress(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>)
         (r.clamp(0.05, 0.95), lbl)
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow).bg(Color::Reset))
-        .style(Style::default().bg(Color::Reset))
-        .title(" Model Weight Loading ");
+    let block = bordered_block(Color::Yellow).title(" Model Weight Loading ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     render_bar_row(frame.buffer_mut(), inner, ratio, &label, Color::Yellow);
+}
+
+fn push_thinking(
+    lines: &mut Vec<Line<'static>>,
+    reasoning: &str,
+    show_thinking: bool,
+    spinner: Option<&str>,
+) {
+    if reasoning.is_empty() {
+        return;
+    }
+    if show_thinking {
+        let (hdr, style) = match spinner {
+            Some(sp) => (format!("◦ Thinking {sp}"), fg_italic(Color::Yellow)),
+            None => ("◦ Thinking".to_string(), fg_italic(Color::DarkGray)),
+        };
+        lines.push(Line::from(Span::styled(hdr, style)));
+        push_indented(lines, "  ", reasoning, fg_italic(Color::DarkGray));
+    } else {
+        let chars = reasoning.chars().count();
+        let (label, style) = match spinner {
+            Some(sp) => (
+                format!("◦ Thinking {sp} ({chars} chars · Ctrl+T to show)"),
+                fg(Color::Yellow),
+            ),
+            None => (
+                format!("◦ [thinking collapsed: {chars} chars · Ctrl+T to toggle]"),
+                fg(Color::DarkGray),
+            ),
+        };
+        lines.push(Line::from(Span::styled(label, style)));
+    }
+}
+
+fn push_assistant_text(lines: &mut Vec<Line<'static>>, text: &str, spinner: Option<&str>) {
+    if text.is_empty() {
+        return;
+    }
+    let hdr = match spinner {
+        Some(sp) => format!("◆ Assistant {sp}"),
+        None => "◆ Assistant".to_string(),
+    };
+    lines.push(Line::from(Span::styled(hdr, fg_bold(Color::Green))));
+    push_indented(lines, "  ", text, fg(Color::Reset));
 }
 
 fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
@@ -467,26 +454,15 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
     if st.entries.is_empty() && !st.streaming.active {
         lines.push(Line::from(Span::styled(
             "Ready. Type a prompt, or /help for commands and keybindings.",
-            Style::default().fg(Color::DarkGray).bg(Color::Reset),
+            fg(Color::DarkGray),
         )));
     }
 
     for entry in st.entries {
         match entry {
             SessionEntry::User { text } => {
-                lines.push(Line::from(vec![Span::styled(
-                    "▸ You",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .bg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
-                )]));
-                for l in text.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {l}"),
-                        Style::default().fg(Color::Reset).bg(Color::Reset),
-                    )));
-                }
+                lines.push(Line::from(Span::styled("▸ You", fg_bold(Color::Cyan))));
+                push_indented(&mut lines, "  ", text, fg(Color::Reset));
                 lines.push(Line::from(""));
             }
             SessionEntry::Assistant {
@@ -496,68 +472,24 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
                 stop_reason,
                 ..
             } => {
-                if !reasoning.is_empty() {
-                    if st.show_thinking {
-                        lines.push(Line::from(Span::styled(
-                            "◦ Thinking",
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .bg(Color::Reset)
-                                .add_modifier(Modifier::ITALIC),
-                        )));
-                        for l in reasoning.lines() {
-                            lines.push(Line::from(Span::styled(
-                                format!("  {l}"),
-                                Style::default()
-                                    .fg(Color::DarkGray)
-                                    .bg(Color::Reset)
-                                    .add_modifier(Modifier::ITALIC),
-                            )));
-                        }
-                    } else {
-                        let chars = reasoning.chars().count();
-                        lines.push(Line::from(Span::styled(
-                            format!("◦ [thinking collapsed: {chars} chars · Ctrl+T to toggle]"),
-                            Style::default().fg(Color::DarkGray).bg(Color::Reset),
-                        )));
-                    }
-                }
-                if !text.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "◆ Assistant",
-                        Style::default()
-                            .fg(Color::Green)
-                            .bg(Color::Reset)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                    for l in text.lines() {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {l}"),
-                            Style::default().fg(Color::Reset).bg(Color::Reset),
-                        )));
-                    }
-                }
+                push_thinking(&mut lines, reasoning, st.show_thinking, None);
+                push_assistant_text(&mut lines, text, None);
                 for tc in tool_calls {
-                    let arg_preview = truncate_with_ellipsis(&tc.arguments, 120);
-                    let icon = tool_icon(&tc.name);
                     lines.push(Line::from(vec![
                         Span::styled(
-                            format!("{icon} {} ", tc.name),
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .bg(Color::Reset)
-                                .add_modifier(Modifier::BOLD),
+                            format!("{} {} ", tool_icon(&tc.name), tc.name),
+                            fg_bold(Color::Magenta),
                         ),
                         Span::styled(
-                            arg_preview,
-                            Style::default().fg(Color::DarkGray).bg(Color::Reset),
+                            truncate_with_ellipsis(&tc.arguments, 120),
+                            fg(Color::DarkGray),
                         ),
                     ]));
                 }
                 if stop_reason == "incomplete" || stop_reason == "aborted" {
                     lines.push(Line::from(Span::styled(
                         format!("  [{stop_reason}]"),
-                        Style::default().fg(Color::Yellow).bg(Color::Reset),
+                        fg(Color::Yellow),
                     )));
                 }
                 lines.push(Line::from(""));
@@ -575,22 +507,16 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
                 };
                 lines.push(Line::from(Span::styled(
                     format!("  {tag} result:{tool_name}"),
-                    Style::default()
-                        .fg(color)
-                        .bg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
+                    fg_bold(color),
                 )));
                 let all_lines: Vec<&str> = display_text.lines().collect();
                 for l in all_lines.iter().take(10) {
-                    lines.push(Line::from(Span::styled(
-                        format!("    {l}"),
-                        Style::default().fg(Color::Gray).bg(Color::Reset),
-                    )));
+                    lines.push(Line::from(Span::styled(format!("    {l}"), fg(Color::Gray))));
                 }
                 if all_lines.len() > 10 {
                     lines.push(Line::from(Span::styled(
                         format!("    … (+{} more lines)", all_lines.len() - 10),
-                        Style::default().fg(Color::DarkGray).bg(Color::Reset),
+                        fg(Color::DarkGray),
                     )));
                 }
                 lines.push(Line::from(""));
@@ -598,15 +524,12 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
             SessionEntry::Compaction { summary } => {
                 lines.push(Line::from(Span::styled(
                     "── Context Compacted ──",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .bg(Color::Reset)
-                        .add_modifier(Modifier::BOLD),
+                    fg_bold(Color::Yellow),
                 )));
                 for l in summary.lines().take(6) {
                     lines.push(Line::from(Span::styled(
                         format!("  {l}"),
-                        Style::default().fg(Color::DarkGray).bg(Color::Reset),
+                        fg(Color::DarkGray),
                     )));
                 }
                 lines.push(Line::from(""));
@@ -618,15 +541,8 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
                     NoticeLevel::Error => ("x", Color::Red),
                 };
                 for (i, l) in text.lines().enumerate() {
-                    let p = if i == 0 {
-                        format!("{prefix} ")
-                    } else {
-                        "  ".to_string()
-                    };
-                    lines.push(Line::from(Span::styled(
-                        format!("{p}{l}"),
-                        Style::default().fg(color).bg(Color::Reset),
-                    )));
+                    let p = if i == 0 { format!("{prefix} ") } else { "  ".to_string() };
+                    lines.push(Line::from(Span::styled(format!("{p}{l}"), fg(color))));
                 }
                 lines.push(Line::from(""));
             }
@@ -634,62 +550,24 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
     }
 
     if st.streaming.active {
-        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][(st.tick as usize) % 8];
-        if !st.streaming.reasoning.is_empty() {
-            if st.show_thinking {
-                lines.push(Line::from(Span::styled(
-                    format!("◦ Thinking {spinner}"),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .bg(Color::Reset)
-                        .add_modifier(Modifier::ITALIC),
-                )));
-                for l in st.streaming.reasoning.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {l}"),
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .bg(Color::Reset)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                }
-            } else {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "◦ Thinking {spinner} ({} chars · Ctrl+T to show)",
-                        st.streaming.reasoning.chars().count()
-                    ),
-                    Style::default().fg(Color::Yellow).bg(Color::Reset),
-                )));
-            }
-        }
+        let spinner = SPINNER[(st.tick as usize) % SPINNER.len()];
+        push_thinking(
+            &mut lines,
+            &st.streaming.reasoning,
+            st.show_thinking,
+            Some(spinner),
+        );
         if !st.streaming.text.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("◆ Assistant {spinner}"),
-                Style::default()
-                    .fg(Color::Green)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for l in st.streaming.text.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {l}"),
-                    Style::default().fg(Color::Reset).bg(Color::Reset),
-                )));
-            }
+            push_assistant_text(&mut lines, &st.streaming.text, Some(spinner));
         } else if let Some(tool) = &st.streaming.active_tool {
-            let icon = tool_icon(tool);
             lines.push(Line::from(Span::styled(
-                format!("{icon} running {tool} {spinner}"),
-                Style::default()
-                    .fg(Color::Magenta)
-                    .bg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
+                format!("{} running {tool} {spinner}", tool_icon(tool)),
+                fg_bold(Color::Magenta),
             )));
         } else if st.streaming.reasoning.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!("{spinner} Generating…"),
-                Style::default().fg(Color::Yellow).bg(Color::Reset),
+                fg(Color::Yellow),
             )));
         }
     }
@@ -697,27 +575,15 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let total_wrapped_lines: usize = lines
         .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_width)
-            }
-        })
+        .map(|l| l.width().div_ceil(inner_width).max(1))
         .sum();
     let visible_h = area.height.saturating_sub(2) as usize;
     let max_scroll = total_wrapped_lines.saturating_sub(visible_h) as u16;
     let scroll_y = max_scroll.saturating_sub(st.scroll_from_bottom.min(max_scroll));
 
     let para = Paragraph::new(Text::from(lines))
-        .style(Style::default().bg(Color::Reset))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray).bg(Color::Reset))
-                .style(Style::default().bg(Color::Reset)),
-        )
+        .style(reset_bg())
+        .block(bordered_block(Color::DarkGray))
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
     frame.render_widget(para, area);
@@ -740,38 +606,26 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
     let display = if st.input.is_empty() {
         Text::from(Line::from(Span::styled(
             "Ask chardx to inspect files, run commands, or edit code…",
-            Style::default().fg(Color::DarkGray).bg(Color::Reset),
+            fg(Color::DarkGray),
         )))
     } else {
-        let input_lines: Vec<Line<'_>> = st
-            .input
-            .split('\n')
-            .map(|l| {
-                Line::from(Span::styled(
-                    l,
-                    Style::default().fg(Color::Reset).bg(Color::Reset),
-                ))
-            })
-            .collect();
-        Text::from(input_lines)
+        Text::from(
+            st.input
+                .split('\n')
+                .map(|l| Line::from(Span::styled(l, fg(Color::Reset))))
+                .collect::<Vec<_>>(),
+        )
     };
 
     let para = Paragraph::new(display)
-        .style(Style::default().bg(Color::Reset))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(border_color).bg(Color::Reset))
-                .style(Style::default().bg(Color::Reset))
-                .title(title),
-        );
+        .style(reset_bg())
+        .block(bordered_block(border_color).title(title));
     frame.render_widget(para, area);
 
     if st.modal.is_none() {
         let inner_w = area.width.saturating_sub(2).max(1) as usize;
         let inner_h = area.height.saturating_sub(2).max(1) as usize;
-        let mut row = 0usize;
-        let mut col = 0usize;
+        let (mut row, mut col) = (0usize, 0usize);
         for ch in st.input.chars().take(st.cursor_chars) {
             if ch == '\n' {
                 row += 1;
@@ -803,11 +657,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
 
             let popup = centered_rect(76, 11, area);
             frame.render_widget(Clear, popup);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow).bg(Color::Reset))
-                .style(Style::default().bg(Color::Reset))
-                .title(title);
+            let block = bordered_block(Color::Yellow).title(title);
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
 
@@ -822,53 +672,39 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
 
             frame.render_widget(
                 Paragraph::new(detail)
-                    .style(Style::default().bg(Color::Reset))
+                    .style(reset_bg())
                     .wrap(Wrap { trim: false }),
                 rows[0],
             );
 
-            let choices = [
-                "Retry",
-                "Load anyway (ignore RAM check)",
-                "Cancel",
-            ];
+            let choices = ["Retry", "Load anyway (ignore RAM check)", "Cancel"];
+            let selected_style = Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
             let items: Vec<ListItem<'_>> = choices
                 .iter()
                 .enumerate()
                 .map(|(i, label)| {
                     if i == *selected {
-                        ListItem::new(format!("▸ {label}")).style(
-                            Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        )
+                        ListItem::new(format!("▸ {label}")).style(selected_style)
                     } else {
-                        ListItem::new(format!("  {label}"))
-                            .style(Style::default().bg(Color::Reset))
+                        ListItem::new(format!("  {label}")).style(reset_bg())
                     }
                 })
                 .collect();
-            frame.render_widget(
-                List::new(items).style(Style::default().bg(Color::Reset)),
-                rows[1],
-            );
+            frame.render_widget(List::new(items).style(reset_bg()), rows[1]);
             frame.render_widget(
                 Paragraph::new("Up/Down or 1-3 to select · Enter to confirm · Esc to cancel")
-                    .style(Style::default().fg(Color::DarkGray).bg(Color::Reset)),
+                    .style(fg(Color::DarkGray)),
                 rows[2],
             );
         }
         ActiveModal::ApproveTool { prompt } => {
-            let msg_lines = prompt.message.lines().count() as u16;
-            let height = (msg_lines + 7).clamp(9, 22);
+            let height = (prompt.message.lines().count() as u16 + 7).clamp(9, 22);
             let popup = centered_rect(76, height, area);
             frame.render_widget(Clear, popup);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Magenta).bg(Color::Reset))
-                .style(Style::default().bg(Color::Reset))
-                .title(format!(" {} ", prompt.title));
+            let block = bordered_block(Color::Magenta).title(format!(" {} ", prompt.title));
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
 
@@ -879,7 +715,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
 
             frame.render_widget(
                 Paragraph::new(prompt.message.as_str())
-                    .style(Style::default().bg(Color::Reset))
+                    .style(reset_bg())
                     .wrap(Wrap { trim: false }),
                 rows[0],
             );
@@ -892,7 +728,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
                             .bg(Color::Green)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("   ", Style::default().bg(Color::Reset)),
+                    Span::styled("   ", reset_bg()),
                     Span::styled(
                         " [n / Esc] Deny ",
                         Style::default()
@@ -901,7 +737,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]))
-                .style(Style::default().bg(Color::Reset)),
+                .style(reset_bg()),
                 rows[1],
             );
         }

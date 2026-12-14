@@ -8,32 +8,37 @@ license = "MIT"
 [[bin]]
 name = "chardx"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4", features = ["derive", "env"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
+bytes = "1"
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive", "env"] }
+crossterm = { version = "0.28", default-features = false, features = ["events", "event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 globset = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 ignore = "0.4"
 libc = "0.2"
 log = "0.4"
-percent-encoding = "2"
 ratatui = "0.29"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
 rusqlite = { version = "0.34", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tempfile = "3"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "process", "macros", "signal"] }
-tokio-stream = "0.1"
 unicode-normalization = "0.1"
-uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use uuid::Uuid;
 
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_tail,
@@ -51,8 +50,8 @@ fn find_shell() -> &'static str {
 }
 
 fn save_temp_output(raw: &[u8]) -> Result<String, String> {
-    let hex = Uuid::new_v4().simple().to_string();
-    let path = std::env::temp_dir().join(format!("pi-bash-{}.log", &hex[..16]));
+    let hex = crate::util::rand_hex(8);
+    let path = std::env::temp_dir().join(format!("pi-bash-{hex}.log"));
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -2,12 +2,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use bytes::Bytes;
+use http::{Method, Request, Uri, header};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::manager::{EngineStatusPayload, LoadProgressSnapshot, MemoryCheck};
+use crate::manager::{EngineStatusPayload, LiveMetricsSnapshot, LoadProgressSnapshot, MemoryCheck};
+use crate::util::percent_encode_segment;
+
+pub type ClientMetrics = LiveMetricsSnapshot;
 
 #[derive(Debug, Clone)]
 pub enum LeaseError {
@@ -40,20 +47,6 @@ pub struct ClientToolCall {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ClientMetrics {
-    pub phase: String,
-    pub used_tokens: usize,
-    pub max_ctx: usize,
-    pub cached_tokens: usize,
-    pub prefill_done: usize,
-    pub prefill_total: usize,
-    pub output_tokens: usize,
-    pub prefill_tps: f64,
-    pub decode_tps: f64,
-    pub live_tps: f64,
-}
-
 #[derive(Debug, Clone)]
 pub enum ResponseStreamEvent {
     Created(String),
@@ -75,19 +68,34 @@ pub struct ProgressUpdateEvent {
 #[derive(Clone)]
 pub struct DaemonClient {
     base_url: String,
-    http: reqwest::Client,
+    connect_addr: String,
+    host_header: String,
+    base_path: String,
 }
 
 impl DaemonClient {
     pub fn new(base_url: &str) -> Result<Self, String> {
         let trimmed = base_url.trim().trim_end_matches('/').to_string();
-        let http = reqwest::Client::builder()
-            .user_agent(format!("chardx/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;
+        let uri: Uri = trimmed
+            .parse()
+            .map_err(|e| format!("Invalid daemon URL '{trimmed}': {e}"))?;
+        if uri.scheme_str() != Some("http") {
+            return Err(format!(
+                "Unsupported daemon URL scheme in '{trimmed}' (expected http://)"
+            ));
+        }
+        let authority = uri
+            .authority()
+            .ok_or_else(|| format!("Daemon URL missing host: '{trimmed}'"))?;
+        let port = authority.port_u16().unwrap_or(80);
+        let connect_addr = format!("{}:{port}", authority.host());
+        let host_header = authority.as_str().to_string();
+        let base_path = uri.path().trim_end_matches('/').to_string();
         Ok(Self {
             base_url: trimmed,
-            http,
+            connect_addr,
+            host_header,
+            base_path,
         })
     }
 
@@ -95,21 +103,79 @@ impl DaemonClient {
         &self.base_url
     }
 
-    pub async fn engine_status(&self) -> Result<EngineStatusPayload, String> {
-        let url = format!("{}/engine/status", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .timeout(Duration::from_secs(3))
-            .send()
+    async fn send_raw(
+        &self,
+        method: Method,
+        path_suffix: &str,
+        json_body: Option<&Value>,
+    ) -> Result<hyper::Response<Incoming>, String> {
+        let stream = TcpStream::connect(&self.connect_addr)
             .await
-            .map_err(|e| format!("daemon unreachable at {}: {e}", self.base_url))?;
-        if !resp.status().is_success() {
-            return Err(format!("GET {url} returned HTTP {}", resp.status()));
-        }
-        resp.json::<EngineStatusPayload>()
+            .map_err(|e| format!("connect {}: {e}", self.connect_addr))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|e| format!("Invalid status JSON: {e}"))
+            .map_err(|e| format!("HTTP handshake failed: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let full_path = format!("{}{path_suffix}", self.base_path);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(&full_path)
+            .header(header::HOST, &self.host_header)
+            .header(
+                header::USER_AGENT,
+                format!("chardx/{}", env!("CARGO_PKG_VERSION")),
+            )
+            .header(header::CONNECTION, "close");
+
+        let body_bytes = if let Some(val) = json_body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(val).map_err(|e| format!("JSON encode error: {e}"))?)
+        } else {
+            Bytes::new()
+        };
+
+        let req = builder
+            .body(Full::new(body_bytes))
+            .map_err(|e| format!("Invalid HTTP request: {e}"))?;
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("HTTP request failed: {e}"))
+    }
+
+    async fn request_json(
+        &self,
+        method: Method,
+        path_suffix: &str,
+        json_body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), String> {
+        let fut = async {
+            let resp = self.send_raw(method, path_suffix, json_body).await?;
+            let status = resp.status().as_u16();
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format!("HTTP read error: {e}"))?
+                .to_bytes();
+            let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            Ok((status, val))
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| format!("request timed out after {}ms", timeout.as_millis()))?
+    }
+
+    async fn request_ok_status(&self, method: Method, path_suffix: &str, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.send_raw(method, path_suffix, None))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|r| r.status().is_success())
     }
 
     pub async fn acquire_lease(
@@ -120,64 +186,51 @@ impl DaemonClient {
         force: bool,
         timeout: Duration,
     ) -> Result<EngineStatusPayload, LeaseError> {
-        let url = format!("{}/engine/leases", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .timeout(timeout)
-            .json(&json!({
-                "client_id": client_id,
-                "ttl_s": ttl_s,
-                "load": load,
-                "force": force,
-            }))
-            .send()
+        let payload = json!({
+            "client_id": client_id,
+            "ttl_s": ttl_s,
+            "load": load,
+            "force": force,
+        });
+        let (status, body_val) = self
+            .request_json(Method::POST, "/engine/leases", Some(&payload), timeout)
             .await
             .map_err(|e| {
                 LeaseError::Network(format!("chardx daemon unreachable at {}: {e}", self.base_url))
             })?;
 
-        let status = resp.status();
-        let body_val = resp.json::<Value>().await.unwrap_or(Value::Null);
-        if status.is_success() {
+        if (200..300).contains(&status) {
             serde_json::from_value::<EngineStatusPayload>(body_val).map_err(|e| LeaseError::Http {
-                status: status.as_u16(),
+                status,
                 message: format!("Malformed lease status response: {e}"),
             })
         } else {
-            Err(parse_lease_error(status.as_u16(), &body_val))
+            Err(parse_lease_error(status, &body_val))
         }
     }
 
     pub async fn release_lease(&self, client_id: &str) -> bool {
-        let enc = utf8_percent_encode(client_id, NON_ALPHANUMERIC).to_string();
-        let url = format!("{}/engine/leases/{enc}", self.base_url);
-        match self
-            .http
-            .delete(&url)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-        {
-            Ok(r) => r.status().is_success(),
-            Err(_) => false,
-        }
+        let enc = percent_encode_segment(client_id);
+        self.request_ok_status(
+            Method::DELETE,
+            &format!("/engine/leases/{enc}"),
+            Duration::from_secs(2),
+        )
+        .await
     }
 
     pub async fn unload_engine(&self) -> Result<bool, String> {
-        let url = format!("{}/engine/unload", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(15))
-            .json(&json!({}))
-            .send()
+        let (status, body) = self
+            .request_json(
+                Method::POST,
+                "/engine/unload",
+                Some(&json!({})),
+                Duration::from_secs(15),
+            )
             .await
             .map_err(|e| format!("Failed to unload Qwen4 (network error: {e})"))?;
-        let status = resp.status();
-        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            return Err(format!("Failed to unload Qwen4 (HTTP {}).", status.as_u16()));
+        if !(200..300).contains(&status) {
+            return Err(format!("Failed to unload Qwen4 (HTTP {status})."));
         }
         Ok(body
             .get("unloaded")
@@ -187,18 +240,13 @@ impl DaemonClient {
 
     /// 250ms HEAD probe matching `qwen4-stateful.ts:isResponseResumable`.
     pub async fn head_response_resumable(&self, response_id: &str) -> bool {
-        let enc = utf8_percent_encode(response_id, NON_ALPHANUMERIC).to_string();
-        let url = format!("{}/responses/{enc}", self.base_url);
-        match self
-            .http
-            .head(&url)
-            .timeout(Duration::from_millis(250))
-            .send()
-            .await
-        {
-            Ok(r) => r.status().is_success(),
-            Err(_) => false,
-        }
+        let enc = percent_encode_segment(response_id);
+        self.request_ok_status(
+            Method::HEAD,
+            &format!("/responses/{enc}"),
+            Duration::from_millis(250),
+        )
+        .await
     }
 
     /// Background subscriber for `GET /v1/engine/progress` SSE stream.
@@ -208,12 +256,11 @@ impl DaemonClient {
     ) -> tokio::task::JoinHandle<()> {
         let client = self.clone();
         tokio::spawn(async move {
-            let url = format!("{}/engine/progress", client.base_url);
             loop {
                 if tx.is_closed() {
                     return;
                 }
-                let Ok(resp) = client.http.get(&url).send().await else {
+                let Ok(resp) = client.send_raw(Method::GET, "/engine/progress", None).await else {
                     tokio::time::sleep(Duration::from_millis(750)).await;
                     continue;
                 };
@@ -222,40 +269,34 @@ impl DaemonClient {
                     continue;
                 }
 
-                let mut stream = resp.bytes_stream();
-                let mut byte_buf: Vec<u8> = Vec::new();
-                let mut cur_event = String::new();
-                while let Some(chunk) = stream.next().await {
+                let mut body = resp.into_body();
+                let mut sse = SseLineDecoder::new();
+                while let Some(frame_res) = body.frame().await {
                     if tx.is_closed() {
                         return;
                     }
-                    let Ok(bytes) = chunk else {
+                    let Ok(frame) = frame_res else {
                         break;
                     };
-                    byte_buf.extend_from_slice(&bytes);
-                    while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-                        let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-                        let line = String::from_utf8_lossy(&raw_line)
-                            .trim_end_matches(['\r', '\n'])
-                            .to_string();
-                        if line.is_empty() {
-                            cur_event.clear();
-                        } else if let Some(ev) = line.strip_prefix("event:") {
-                            cur_event = ev.trim().to_string();
-                        } else if let Some(data) = line.strip_prefix("data:")
-                            && (cur_event.is_empty() || cur_event == "engine.progress")
-                                && let Ok(v) = serde_json::from_str::<Value>(data.trim())
+                    let Some(bytes) = frame.data_ref() else {
+                        continue;
+                    };
+                    let keep_going = sse.push(bytes, |ev, data| {
+                        if (ev.is_empty() || ev == "engine.progress")
+                            && let Ok(v) = serde_json::from_str::<Value>(data)
+                        {
+                            let loaded = v.get("loaded").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let prog_val = v.get("progress").unwrap_or(&v);
+                            if let Ok(progress) =
+                                serde_json::from_value::<LoadProgressSnapshot>(prog_val.clone())
                             {
-                                let loaded =
-                                    v.get("loaded").and_then(|x| x.as_bool()).unwrap_or(false);
-                                let prog_val = v.get("progress").unwrap_or(&v);
-                                if let Ok(progress) =
-                                    serde_json::from_value::<LoadProgressSnapshot>(prog_val.clone())
-                                    && tx.send(ProgressUpdateEvent { loaded, progress }).is_err()
-                                {
-                                    return;
-                                }
+                                return tx.send(ProgressUpdateEvent { loaded, progress }).is_ok();
                             }
+                        }
+                        !tx.is_closed()
+                    });
+                    if !keep_going {
+                        return;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -270,66 +311,90 @@ impl DaemonClient {
         tx: mpsc::UnboundedSender<ResponseStreamEvent>,
         abort: Arc<AtomicBool>,
     ) -> Result<(), LeaseError> {
-        let url = format!("{}/responses", self.base_url);
         let resp = self
-            .http
-            .post(&url)
-            .json(payload)
-            .send()
+            .send_raw(Method::POST, "/responses", Some(payload))
             .await
-            .map_err(|e| LeaseError::Network(format!("POST {url} failed: {e}")))?;
+            .map_err(|e| LeaseError::Network(format!("POST {}/responses failed: {e}", self.base_url)))?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
             return Err(parse_lease_error(status.as_u16(), &body));
         }
 
-        let mut stream = resp.bytes_stream();
-        let mut byte_buf: Vec<u8> = Vec::new();
-        let mut cur_event = String::new();
+        let mut body = resp.into_body();
+        let mut sse = SseLineDecoder::new();
 
-        while let Some(chunk) = stream.next().await {
+        loop {
             if abort.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let bytes = chunk.map_err(|e| LeaseError::Network(format!("SSE read error: {e}")))?;
-            byte_buf.extend_from_slice(&bytes);
-
-            while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
-                let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
-                let line = String::from_utf8_lossy(&raw_line)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_string();
-                if line.is_empty() {
-                    cur_event.clear();
-                    continue;
+            let frame = match tokio::time::timeout(Duration::from_millis(100), body.frame()).await {
+                Ok(Some(res)) => {
+                    res.map_err(|e| LeaseError::Network(format!("SSE read error: {e}")))?
                 }
-                if let Some(ev) = line.strip_prefix("event:") {
-                    cur_event = ev.trim().to_string();
-                    continue;
+                Ok(None) => break,
+                Err(_) => continue,
+            };
+            let Some(bytes) = frame.data_ref() else {
+                continue;
+            };
+            let keep_going = sse.push(bytes, |ev, data| {
+                if data.is_empty() || data == "[DONE]" {
+                    return true;
                 }
-                if let Some(data) = line.strip_prefix("data:") {
-                    let trimmed = data.trim();
-                    if trimmed.is_empty() || trimmed == "[DONE]" {
-                        continue;
-                    }
-                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                        continue;
-                    };
-                    let ev_type = val
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(cur_event.as_str());
-                    if let Some(ev) = decode_sse_event(ev_type, &val)
-                        && tx.send(ev).is_err()
-                    {
-                        return Ok(());
+                if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or(ev);
+                    if let Some(parsed) = decode_sse_event(ev_type, &val) {
+                        return tx.send(parsed).is_ok();
                     }
                 }
+                true
+            });
+            if !keep_going {
+                return Ok(());
             }
         }
         Ok(())
+    }
+}
+
+struct SseLineDecoder {
+    buf: Vec<u8>,
+    event: String,
+}
+
+impl SseLineDecoder {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            event: String::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], mut on_data: impl FnMut(&str, &str) -> bool) -> bool {
+        self.buf.extend_from_slice(bytes);
+        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = self.buf.drain(..=nl).collect();
+            let line_owned = String::from_utf8_lossy(&raw);
+            let line = line_owned.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                self.event.clear();
+            } else if let Some(ev) = line.strip_prefix("event:") {
+                self.event = ev.trim().to_string();
+            } else if let Some(data) = line.strip_prefix("data:")
+                && !on_data(&self.event, data.trim())
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -345,14 +410,16 @@ fn parse_lease_error(status: u16, body: &Value) -> LeaseError {
         .map(str::to_string)
         .unwrap_or_else(|| format!("Failed to reach Qwen4 (HTTP {status})"));
 
-    if status == 507 && code == "insufficient_memory"
+    if status == 507
+        && code == "insufficient_memory"
         && let Some(details) = err.and_then(|e| e.get("details"))
-            && let Ok(check) = serde_json::from_value::<MemoryCheck>(details.clone()) {
-                return LeaseError::InsufficientMemory {
-                    check,
-                    message: msg,
-                };
-            }
+        && let Ok(check) = serde_json::from_value::<MemoryCheck>(details.clone())
+    {
+        return LeaseError::InsufficientMemory {
+            check,
+            message: msg,
+        };
+    }
     LeaseError::Http {
         status,
         message: msg,
@@ -381,67 +448,29 @@ fn decode_sse_event(ev_type: &str, val: &Value) -> Option<ResponseStreamEvent> {
             let item = val.get("item")?;
             if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
                 return Some(ResponseStreamEvent::ToolCallDone(ClientToolCall {
-                    fc_id: item
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    fc_id: item.get("id").and_then(|v| v.as_str()).unwrap_or("").into(),
                     call_id: item
                         .get("call_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .to_string(),
+                        .into(),
                     name: item
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .to_string(),
+                        .into(),
                     arguments: item
                         .get("arguments")
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}")
-                        .to_string(),
+                        .into(),
                 }));
             }
             None
         }
-        "chardx.metrics" => Some(ResponseStreamEvent::Metrics(ClientMetrics {
-            phase: val
-                .get("phase")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            used_tokens: val
-                .get("used_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            max_ctx: val.get("max_ctx").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            cached_tokens: val
-                .get("cached_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            prefill_done: val
-                .get("prefill_done")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            prefill_total: val
-                .get("prefill_total")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            output_tokens: val
-                .get("output_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize,
-            prefill_tps: val
-                .get("prefill_tps")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-            decode_tps: val
-                .get("decode_tps")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-            live_tps: val.get("live_tps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        })),
+        "chardx.metrics" => serde_json::from_value::<ClientMetrics>(val.clone())
+            .ok()
+            .map(ResponseStreamEvent::Metrics),
         "response.completed" => val
             .get("response")
             .cloned()

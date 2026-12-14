@@ -2,34 +2,43 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-pub fn default_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty() {
-            return PathBuf::from(xdg).join("qwen4-harness");
-        }
+fn xdg_dir(env_var: &str, xdg_sub: &str, home_sub: &str, fallback: &str) -> PathBuf {
+    if let Ok(xdg) = std::env::var(env_var)
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join(xdg_sub);
+    }
     if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty() {
-            return PathBuf::from(home).join(".cache/qwen4-harness");
-        }
-    PathBuf::from("/tmp/qwen4-harness")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(home_sub);
+    }
+    PathBuf::from(fallback)
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    xdg_dir(
+        "XDG_CACHE_HOME",
+        "qwen4-harness",
+        ".cache/qwen4-harness",
+        "/tmp/qwen4-harness",
+    )
 }
 
 pub fn default_weights_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.is_empty() {
-            return PathBuf::from(xdg).join("qwen4");
-        }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty() {
-            return PathBuf::from(home).join(".local/share/qwen4");
-        }
-    PathBuf::from("/var/lib/qwen4")
+    xdg_dir(
+        "XDG_DATA_HOME",
+        "qwen4",
+        ".local/share/qwen4",
+        "/var/lib/qwen4",
+    )
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "chardx",
     version,
+    propagate_version = true,
     about = "Native Rust coding-agent TUI and stateful Responses API daemon for qwen4-engine"
 )]
 pub struct Cli {
@@ -50,18 +59,6 @@ pub enum Commands {
     /// Download and SHA-256 verify Qwen4 Strata weights and tokenizer
     #[command(name = "download-weights")]
     DownloadWeights(DownloadArgs),
-}
-
-/// Standalone `qwen4-harness` argv[0] compatibility CLI (parses daemon args directly).
-#[derive(Debug, Parser)]
-#[command(
-    name = "qwen4-harness",
-    version,
-    about = "Stateful OpenAI Responses API daemon for radeon-slop-engine (qwen4-engine)"
-)]
-pub struct CompatDaemonCli {
-    #[command(flatten)]
-    pub daemon: DaemonArgs,
 }
 
 #[derive(Debug, Clone, Args)]

@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::client::ClientToolCall;
 use crate::qwen4_format::DEFAULT_MAX_TOOL_OUTPUT_TOKENS;
+use crate::util::new_uuid_v4;
 
 pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
@@ -44,6 +44,23 @@ pub enum SessionEntry {
     },
 }
 
+impl SessionEntry {
+    pub fn tool_error(
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        msg: impl Into<String>,
+    ) -> Self {
+        let text = msg.into();
+        Self::ToolResult {
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            output_value: Value::String(text.clone()),
+            display_text: text,
+            is_error: true,
+        }
+    }
+}
+
 pub struct SessionState {
     pub session_id: String,
     pub model_id: String,
@@ -66,7 +83,7 @@ impl SessionState {
         tools: Vec<Value>,
     ) -> Self {
         Self {
-            session_id: Uuid::new_v4().to_string(),
+            session_id: new_uuid_v4(),
             model_id,
             context_window,
             max_tokens,
@@ -79,7 +96,7 @@ impl SessionState {
     }
 
     pub fn reset(&mut self) {
-        self.session_id = Uuid::new_v4().to_string();
+        self.session_id = new_uuid_v4();
         self.entries.clear();
     }
 

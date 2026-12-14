@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::tools::path_utils::resolve_to_cwd;
@@ -8,6 +7,7 @@ use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head,
 };
 use crate::tools::{ToolContentBlock, ToolExecResult};
+use crate::util::base64_encode;
 
 pub fn tool_definition() -> Value {
     json!({
@@ -82,7 +82,7 @@ pub fn execute(args: &Value, cwd: &Path) -> ToolExecResult {
     };
 
     if let Some(mime) = detect_image_mime(&raw) {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let b64 = base64_encode(&raw);
         return ToolExecResult {
             blocks: vec![
                 ToolContentBlock::Text(format!("Read image file [{mime}]")),

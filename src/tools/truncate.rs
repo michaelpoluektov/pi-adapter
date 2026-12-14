@@ -25,7 +25,6 @@ pub struct TruncationResult {
     pub truncated: bool,
     pub truncated_by: TruncatedBy,
     pub total_lines: usize,
-    pub total_bytes: usize,
     pub output_lines: usize,
     pub output_bytes: usize,
     pub first_line_exceeds_limit: bool,
@@ -37,25 +36,22 @@ pub fn split_lines_for_counting(content: &str) -> Vec<&str> {
     if content.is_empty() {
         return Vec::new();
     }
-    let stripped = content.strip_suffix('\n').unwrap_or(content);
-    stripped.split('\n').collect()
+    content.strip_suffix('\n').unwrap_or(content).split('\n').collect()
 }
 
 /// Exact `truncateHead` from `pi 1.8.0`.
 pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
-    let total_bytes = content.len();
     let lines = split_lines_for_counting(content);
     let total_lines = lines.len();
 
-    if total_lines <= max_lines && total_bytes <= max_bytes {
+    if total_lines <= max_lines && content.len() <= max_bytes {
         return TruncationResult {
             content: content.to_string(),
             truncated: false,
             truncated_by: TruncatedBy::None,
             total_lines,
-            total_bytes,
             output_lines: total_lines,
-            output_bytes: total_bytes,
+            output_bytes: content.len(),
             first_line_exceeds_limit: false,
             last_line_partial: false,
         };
@@ -67,7 +63,6 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
             truncated: true,
             truncated_by: TruncatedBy::Bytes,
             total_lines,
-            total_bytes,
             output_lines: 0,
             output_bytes: 0,
             first_line_exceeds_limit: true,
@@ -84,7 +79,7 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
             truncated_by = TruncatedBy::Lines;
             break;
         }
-        let add = line.len() + if i > 0 { 1 } else { 0 };
+        let add = line.len() + usize::from(i > 0);
         if output_bytes + add > max_bytes {
             truncated_by = TruncatedBy::Bytes;
             break;
@@ -101,7 +96,6 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
         truncated: true,
         truncated_by,
         total_lines,
-        total_bytes,
         output_lines,
         first_line_exceeds_limit: false,
         last_line_partial: false,
@@ -112,29 +106,22 @@ fn slice_last_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
-    let bytes = s.as_bytes();
-    let mut start = bytes.len() - max_bytes;
-    while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
-        start += 1;
-    }
-    &s[start..]
+    &s[s.ceil_char_boundary(s.len() - max_bytes)..]
 }
 
 /// Exact `truncateTail` from `pi 1.8.0`.
 pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
-    let total_bytes = content.len();
     let lines = split_lines_for_counting(content);
     let total_lines = lines.len();
 
-    if total_lines <= max_lines && total_bytes <= max_bytes {
+    if total_lines <= max_lines && content.len() <= max_bytes {
         return TruncationResult {
             content: content.to_string(),
             truncated: false,
             truncated_by: TruncatedBy::None,
             total_lines,
-            total_bytes,
             output_lines: total_lines,
-            output_bytes: total_bytes,
+            output_bytes: content.len(),
             first_line_exceeds_limit: false,
             last_line_partial: false,
         };
@@ -150,7 +137,7 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
             truncated_by = TruncatedBy::Lines;
             break;
         }
-        let sep = if kept_rev.is_empty() { 0 } else { 1 };
+        let sep = usize::from(!kept_rev.is_empty());
         let add = line.len() + sep;
         if output_bytes + add > max_bytes {
             truncated_by = TruncatedBy::Bytes;
@@ -178,7 +165,6 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
         truncated: true,
         truncated_by,
         total_lines,
-        total_bytes,
         output_lines,
         first_line_exceeds_limit: false,
         last_line_partial,
@@ -198,14 +184,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_size_matches_pi() {
+    fn format_size_and_head_tail_truncation_match_pi() {
         assert_eq!(format_size(512), "512B");
         assert_eq!(format_size(51200), "50.0KB");
         assert_eq!(format_size(2 * 1024 * 1024), "2.0MB");
-    }
 
-    #[test]
-    fn truncate_head_exact_2000_lines_with_trailing_newline_not_truncated() {
         let mut s = String::new();
         for i in 0..2000 {
             s.push_str(&format!("l{i}\n"));
@@ -213,15 +196,12 @@ mod tests {
         let r = truncate_head(&s, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
         assert!(!r.truncated);
         assert_eq!(r.total_lines, 2000);
-    }
 
-    #[test]
-    fn truncate_tail_utf8_safe_partial_line() {
-        let s = "🚀".repeat(50);
-        let r = truncate_tail(&s, 2000, 10);
-        assert!(r.truncated);
-        assert!(r.last_line_partial);
-        assert!(r.output_bytes <= 10);
-        assert!(std::str::from_utf8(r.content.as_bytes()).is_ok());
+        let emojis = "🚀".repeat(50);
+        let t = truncate_tail(&emojis, 2000, 10);
+        assert!(t.truncated);
+        assert!(t.last_line_partial);
+        assert!(t.output_bytes <= 10);
+        assert!(std::str::from_utf8(t.content.as_bytes()).is_ok());
     }
 }

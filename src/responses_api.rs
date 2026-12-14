@@ -4,17 +4,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
-use uuid::Uuid;
 
 use crate::engine::{DecodeOptions, EngineClient, EngineError};
-use crate::manager::{EngineManager, EngineStatusPayload, LiveMetricsSnapshot, LoadProgressSnapshot, ManagerError};
+use crate::manager::{
+    EngineManager, EngineStatusPayload, LiveMetricsSnapshot, LoadProgressSnapshot, ManagerError,
+};
 use crate::qwen4_format::{
     DEFAULT_MAX_TOOL_OUTPUT_TOKENS, ParsedToolCall, Qwen4StreamParser, StreamEvent,
-    encode_delta_prompt, encode_full_prompt, normalize_effort,
+    TempImageFiles, encode_delta_prompt, encode_full_prompt, normalize_effort,
 };
 use crate::state_store::{CommitParams, StateStore, StoreError};
 use crate::tokenizer::Qwen4Tokenizer;
+use crate::util::{rand_hex, round1, round2};
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -111,8 +112,7 @@ pub struct ResponsesService {
 }
 
 fn new_id(prefix: &str) -> String {
-    let hex = Uuid::new_v4().simple().to_string();
-    format!("{prefix}_{}", &hex[..24])
+    format!("{prefix}_{}", rand_hex(12))
 }
 
 fn now_unix_secs() -> u64 {
@@ -120,14 +120,6 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn round1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
 }
 
 impl ResponsesService {
@@ -163,10 +155,6 @@ impl ResponsesService {
         })
     }
 
-    pub fn store(&self) -> &Arc<StateStore> {
-        &self.store
-    }
-
     pub fn manager(&self) -> Option<&Arc<EngineManager>> {
         self.manager.as_ref()
     }
@@ -192,13 +180,9 @@ impl ResponsesService {
             load_progress: LoadProgressSnapshot {
                 state: "ready".to_string(),
                 stage: "ready".to_string(),
-                done_bytes: 0,
-                total_bytes: 0,
                 percent: 100.0,
                 exact: true,
-                elapsed_s: 0.0,
-                bytes_per_sec: 0.0,
-                error: None,
+                ..LoadProgressSnapshot::default()
             },
             metrics: LiveMetricsSnapshot::idle(info.max_ctx),
         }
@@ -281,18 +265,19 @@ impl ResponsesService {
         let mut vision = serde_json::Map::new();
         if loaded
             && let Ok(_guard) = self.exec_lock.try_lock()
-                && self.manager.as_ref().map(|m| m.is_loaded()).unwrap_or(true) {
-                    if let Ok(ms) = self.engine.mem_stats() {
-                        for (k, v) in ms {
-                            mem.insert(k, Value::String(v));
-                        }
-                    }
-                    if let Ok(vs) = self.engine.vision_status() {
-                        for (k, v) in vs {
-                            vision.insert(k, Value::String(v));
-                        }
-                    }
+            && self.manager.as_ref().map(|m| m.is_loaded()).unwrap_or(true)
+        {
+            if let Ok(ms) = self.engine.mem_stats() {
+                for (k, v) in ms {
+                    mem.insert(k, Value::String(v));
                 }
+            }
+            if let Ok(vs) = self.engine.vision_status() {
+                for (k, v) in vs {
+                    vision.insert(k, Value::String(v));
+                }
+            }
+        }
         let info = self.engine.info();
         json!({
             "status": "ok",
@@ -387,13 +372,14 @@ impl ResponsesService {
 
         // Early validation before acquiring GPU lock or starting SSE headers.
         if let Some(pid) = &prev_id
-            && !self.store.is_resumable(pid) {
-                return Err(ApiError::new(
-                    404,
-                    format!("Previous response '{pid}' was not found or has been evicted."),
-                    "previous_response_not_found",
-                ));
-            }
+            && !self.store.is_resumable(pid)
+        {
+            return Err(ApiError::new(
+                404,
+                format!("Previous response '{pid}' was not found or has been evicted."),
+                "previous_response_not_found",
+            ));
+        }
 
         let effort = normalize_effort(obj.get("reasoning"), &self.cfg.default_effort);
         let max_out = obj
@@ -404,35 +390,36 @@ impl ResponsesService {
             .unwrap_or(self.cfg.default_max_output_tokens)
             .max(1);
 
-        let temperature = obj
-            .get("temperature")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(self.cfg.default_temperature);
-        let top_p = obj
-            .get("top_p")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(self.cfg.default_top_p);
-        let top_k = obj
-            .get("top_k")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(self.cfg.default_top_k);
-        let min_p = obj
-            .get("min_p")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(self.cfg.default_min_p);
-        let seed = obj.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-        let spec = obj
-            .get("spec")
-            .and_then(|v| v.as_i64())
-            .map(|n| n as i32)
-            .unwrap_or(self.cfg.default_spec);
+        let decode_opts = DecodeOptions {
+            temperature: obj
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(self.cfg.default_temperature),
+            top_p: obj
+                .get("top_p")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(self.cfg.default_top_p),
+            top_k: obj
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(self.cfg.default_top_k),
+            min_p: obj
+                .get("min_p")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(self.cfg.default_min_p),
+            seed: obj.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+            spec: obj
+                .get("spec")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32)
+                .unwrap_or(self.cfg.default_spec),
+            stop_ids: Vec::new(),
+        };
         let store_flag = obj.get("store").and_then(|v| v.as_bool()).unwrap_or(true);
 
         let resp_id = new_id("resp");
         let created_at = now_unix_secs();
-        let img_tmpdir = TempDir::with_prefix("chardx_img_")
-            .map_err(|e| ApiError::new(500, format!("Failed to create temp dir: {e}"), "internal_error"))?;
 
         let _exec_guard = self.exec_lock.lock().unwrap();
         if let Some(mgr) = &self.manager {
@@ -450,18 +437,9 @@ impl ResponsesService {
             tools,
             &effort,
             max_out,
-            DecodeOptions {
-                temperature,
-                top_p,
-                top_k,
-                min_p,
-                seed,
-                spec,
-                stop_ids: Vec::new(),
-            },
+            decode_opts,
             store_flag,
-            img_tmpdir.path(),
-            emit_sse,
+            SseEmitter::new(emit_sse),
             abort,
         );
 
@@ -491,8 +469,7 @@ impl ResponsesService {
         max_out: usize,
         decode_opts: DecodeOptions,
         store_flag: bool,
-        img_tmpdir: &std::path::Path,
-        mut emit_sse: Option<EmitSseFn<'_>>,
+        mut emitter: SseEmitter<'_>,
         abort: Option<&Arc<AtomicBool>>,
     ) -> Result<Value, ApiError> {
         // 1. Restore or reset slot 0 via StateStore
@@ -503,15 +480,15 @@ impl ResponsesService {
             }
             Err(StoreError::Engine(e)) => {
                 self.store.invalidate_hot_slot();
-                let st = if e.code == "oom_kv_pages" { 507 } else { 500 };
-                return Err(ApiError::new(st, e.message, e.code));
+                return Err(engine_err_to_api(e));
             }
             Err(e) => {
                 return Err(ApiError::new(500, e.to_string(), "internal_error"));
             }
         };
 
-        // 2. Encode prompt (full initial vs pure delta)
+        // 2. Encode prompt (full initial vs pure delta); temp image files created lazily only if needed
+        let mut img_temps = TempImageFiles::default();
         let (enc, cached_tokens) = match &parent {
             None => {
                 let enc = encode_full_prompt(
@@ -520,7 +497,7 @@ impl ResponsesService {
                     raw_input,
                     tools,
                     effort,
-                    img_tmpdir,
+                    &mut img_temps,
                     self.cfg.max_tool_output_tokens,
                 )
                 .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
@@ -537,7 +514,7 @@ impl ResponsesService {
                     raw_input,
                     eff,
                     p.ended_with_im_end,
-                    img_tmpdir,
+                    &mut img_temps,
                     self.cfg.max_tool_output_tokens,
                 )
                 .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
@@ -576,19 +553,6 @@ impl ResponsesService {
             ));
         }
 
-        let mut seq: u64 = 0;
-        let send = |emit: &mut Option<EmitSseFn<'_>>, seq: &mut u64, ev_type: &str, mut payload: Value| {
-            let Some(cb) = emit.as_deref_mut() else {
-                return;
-            };
-            if let Some(map) = payload.as_object_mut() {
-                map.insert("type".to_string(), Value::String(ev_type.to_string()));
-                map.insert("sequence_number".to_string(), json!(*seq));
-            }
-            *seq += 1;
-            cb(ev_type, payload);
-        };
-
         let base_resp = json!({
             "id": resp_id,
             "object": "response",
@@ -599,55 +563,36 @@ impl ResponsesService {
             "output": [],
             "usage": Value::Null,
         });
-        send(&mut emit_sse, &mut seq, "response.created", json!({ "response": base_resp }));
-        send(&mut emit_sse, &mut seq, "response.in_progress", json!({ "response": base_resp }));
+        emitter.emit("response.created", json!({ "response": base_resp }));
+        emitter.emit("response.in_progress", json!({ "response": base_resp }));
 
         let prompt_new_tokens = enc.token_ids.len();
+        let mut live = LiveMetricsSnapshot {
+            generating: true,
+            phase: "prefill".to_string(),
+            used_tokens: cached_tokens,
+            max_ctx,
+            cached_tokens,
+            prefill_total: prompt_new_tokens,
+            ..LiveMetricsSnapshot::default()
+        };
         if let Some(mgr) = &self.manager {
-            mgr.update_metrics(|m| {
-                m.generating = true;
-                m.phase = "prefill".to_string();
-                m.used_tokens = cached_tokens;
-                m.max_ctx = max_ctx;
-                m.cached_tokens = cached_tokens;
-                m.prefill_done = 0;
-                m.prefill_total = prompt_new_tokens;
-                m.output_tokens = 0;
-                m.live_tps = 0.0;
-            });
+            mgr.update_metrics(|m| *m = live.clone());
         }
 
         // 3. Run PREFILL on slot 0 (with live chunk progress telemetry)
         let pf = {
             let mgr_opt = self.manager.clone();
             let mut on_pp = |pp: crate::engine::PrefillProgress| {
-                let used = cached_tokens + pp.done;
+                live.phase = "prefill".to_string();
+                live.used_tokens = cached_tokens + pp.done;
+                live.prefill_done = pp.done;
+                live.prefill_total = pp.total;
+                live.prefill_tps = round1(pp.tps);
                 if let Some(mgr) = &mgr_opt {
-                    mgr.update_metrics(|m| {
-                        m.phase = "prefill".to_string();
-                        m.used_tokens = used;
-                        m.prefill_done = pp.done;
-                        m.prefill_total = pp.total;
-                        m.prefill_tps = round1(pp.tps);
-                    });
+                    mgr.update_metrics(|m| *m = live.clone());
                 }
-                send(
-                    &mut emit_sse,
-                    &mut seq,
-                    "chardx.metrics",
-                    json!({
-                        "phase": "prefill",
-                        "used_tokens": used,
-                        "max_ctx": max_ctx,
-                        "cached_tokens": cached_tokens,
-                        "prefill_done": pp.done,
-                        "prefill_total": pp.total,
-                        "output_tokens": 0,
-                        "prefill_tps": round1(pp.tps),
-                        "decode_tps": 0.0,
-                        "live_tps": 0.0,
-                    }),
-                );
+                emitter.emit_metrics(&live, None);
             };
             match self
                 .engine
@@ -661,33 +606,16 @@ impl ResponsesService {
             }
         };
 
+        live.used_tokens = pf.pos;
+        live.prefill_done = prompt_new_tokens;
+        live.prefill_total = prompt_new_tokens;
+        live.prefill_tps = round1(pf.tps);
+        live.phase = "prefill_done".to_string();
+        emitter.emit_metrics(&live, Some(round2(pf.ms)));
+        live.phase = "decode".to_string();
         if let Some(mgr) = &self.manager {
-            mgr.update_metrics(|m| {
-                m.phase = "decode".to_string();
-                m.used_tokens = pf.pos;
-                m.prefill_done = prompt_new_tokens;
-                m.prefill_total = prompt_new_tokens;
-                m.prefill_tps = round1(pf.tps);
-            });
+            mgr.update_metrics(|m| *m = live.clone());
         }
-        send(
-            &mut emit_sse,
-            &mut seq,
-            "chardx.metrics",
-            json!({
-                "phase": "prefill_done",
-                "used_tokens": pf.pos,
-                "max_ctx": max_ctx,
-                "cached_tokens": cached_tokens,
-                "prefill_done": prompt_new_tokens,
-                "prefill_total": prompt_new_tokens,
-                "output_tokens": 0,
-                "prefill_ms": round2(pf.ms),
-                "prefill_tps": round1(pf.tps),
-                "decode_tps": 0.0,
-                "live_tps": 0.0,
-            }),
-        );
 
         // 4. Streaming DECODE + OpenAI Responses SSE state machine + smooth live TPS telemetry
         let mut parser = Qwen4StreamParser::new(self.tok.clone(), enc.effort != "off", tools);
@@ -701,7 +629,7 @@ impl ResponsesService {
             let mgr_opt = self.manager.clone();
             let mut on_tok = |tid: u32| {
                 let evs = parser.push_token(tid);
-                state.handle_events(evs, &mut emit_sse, &mut seq);
+                state.handle_events(evs, &mut emitter);
 
                 emitted_count += 1;
                 let now = Instant::now();
@@ -712,9 +640,9 @@ impl ResponsesService {
                     token_times.pop_front();
                 }
 
-                let should_emit = emitted_count <= 2
-                    || now.duration_since(last_metrics_emit) >= Duration::from_millis(80);
-                if should_emit {
+                if emitted_count <= 2
+                    || now.duration_since(last_metrics_emit) >= Duration::from_millis(80)
+                {
                     last_metrics_emit = now;
                     let total_dt = now.duration_since(decode_t0).as_secs_f64().max(1e-6);
                     let avg_tps = (emitted_count as f64) / total_dt;
@@ -730,31 +658,15 @@ impl ResponsesService {
                     } else {
                         avg_tps
                     };
-                    let used = pf.pos + emitted_count;
+                    live.phase = "decode".to_string();
+                    live.used_tokens = pf.pos + emitted_count;
+                    live.output_tokens = emitted_count;
+                    live.decode_tps = round2(avg_tps);
+                    live.live_tps = round2(live_tps);
                     if let Some(mgr) = &mgr_opt {
-                        mgr.update_metrics(|m| {
-                            m.phase = "decode".to_string();
-                            m.used_tokens = used;
-                            m.output_tokens = emitted_count;
-                            m.decode_tps = round2(avg_tps);
-                            m.live_tps = round2(live_tps);
-                        });
+                        mgr.update_metrics(|m| *m = live.clone());
                     }
-                    send(
-                        &mut emit_sse,
-                        &mut seq,
-                        "chardx.metrics",
-                        json!({
-                            "phase": "decode",
-                            "used_tokens": used,
-                            "max_ctx": max_ctx,
-                            "cached_tokens": cached_tokens,
-                            "output_tokens": emitted_count,
-                            "prefill_tps": round1(pf.tps),
-                            "decode_tps": round2(avg_tps),
-                            "live_tps": round2(live_tps),
-                        }),
-                    );
+                    emitter.emit_metrics(&live, None);
                 }
             };
 
@@ -771,16 +683,15 @@ impl ResponsesService {
         };
 
         let tail_evs = parser.finish();
-        state.handle_events(tail_evs, &mut emit_sse, &mut seq);
-        state.close_reasoning(&mut emit_sse, &mut seq);
-        state.close_message(&mut emit_sse, &mut seq);
+        state.handle_events(tail_evs, &mut emitter);
+        state.close_reasoning(&mut emitter);
+        state.close_message(&mut emitter);
 
         let final_pos = pf.pos + dec.tokens.len();
         let ended_with_im_end = dec
             .tokens
             .last()
-            .map(|&t| t == self.tok.id_im_end() || t == self.tok.id_endoftext())
-            .unwrap_or(false);
+            .is_some_and(|&t| t == self.tok.id_im_end() || t == self.tok.id_endoftext());
 
         let (resp_status, incomplete_details) = match dec.finish_reason.as_str() {
             "stop" => ("completed", Value::Null),
@@ -823,14 +734,10 @@ impl ResponsesService {
         });
 
         if let Some(mgr) = &self.manager {
-            mgr.update_metrics(|m| {
-                m.used_tokens = final_pos;
-                m.max_ctx = max_ctx;
-                m.cached_tokens = cached_tokens;
-                m.output_tokens = output_tokens;
-                m.prefill_tps = round1(pf.tps);
-                m.decode_tps = round2(dec.tps);
-            });
+            live.used_tokens = final_pos;
+            live.output_tokens = output_tokens;
+            live.decode_tps = round2(dec.tps);
+            mgr.update_metrics(|m| *m = live.clone());
         }
 
         // 5. Commit DAG node & apply checkpoint policy
@@ -861,12 +768,7 @@ impl ResponsesService {
         } else {
             "response.incomplete"
         };
-        send(
-            &mut emit_sse,
-            &mut seq,
-            terminal_event,
-            json!({ "response": final_resp }),
-        );
+        emitter.emit(terminal_event, json!({ "response": final_resp }));
         Ok(final_resp)
     }
 }
@@ -874,6 +776,40 @@ impl ResponsesService {
 fn engine_err_to_api(exc: EngineError) -> ApiError {
     let status = if exc.code == "oom_kv_pages" { 507 } else { 500 };
     ApiError::new(status, exc.message, exc.code)
+}
+
+struct SseEmitter<'a> {
+    cb: Option<EmitSseFn<'a>>,
+    seq: u64,
+}
+
+impl<'a> SseEmitter<'a> {
+    fn new(cb: Option<EmitSseFn<'a>>) -> Self {
+        Self { cb, seq: 0 }
+    }
+
+    fn emit(&mut self, ev_type: &str, mut payload: Value) {
+        let Some(cb) = self.cb.as_deref_mut() else {
+            return;
+        };
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("type".to_string(), Value::String(ev_type.to_string()));
+            map.insert("sequence_number".to_string(), json!(self.seq));
+        }
+        self.seq += 1;
+        cb(ev_type, payload);
+    }
+
+    fn emit_metrics(&mut self, snap: &LiveMetricsSnapshot, prefill_ms: Option<f64>) {
+        if self.cb.is_none() {
+            return;
+        }
+        let mut payload = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+        if let (Some(ms), Some(map)) = (prefill_ms, payload.as_object_mut()) {
+            map.insert("prefill_ms".to_string(), json!(ms));
+        }
+        self.emit("chardx.metrics", payload);
+    }
 }
 
 struct SseTurnState {
@@ -907,19 +843,7 @@ impl SseTurnState {
         }
     }
 
-    fn emit(emit_sse: &mut Option<EmitSseFn<'_>>, seq: &mut u64, ev_type: &str, mut payload: Value) {
-        let Some(cb) = emit_sse.as_deref_mut() else {
-            return;
-        };
-        if let Some(map) = payload.as_object_mut() {
-            map.insert("type".to_string(), Value::String(ev_type.to_string()));
-            map.insert("sequence_number".to_string(), json!(*seq));
-        }
-        *seq += 1;
-        cb(ev_type, payload);
-    }
-
-    fn open_reasoning(&mut self, emit_sse: &mut Option<EmitSseFn<'_>>, seq: &mut u64) {
+    fn open_reasoning(&mut self, emitter: &mut SseEmitter<'_>) {
         if self.rs_open {
             return;
         }
@@ -928,18 +852,14 @@ impl SseTurnState {
         self.rs_idx = self.output_index;
         self.output_index += 1;
         self.rs_buf.clear();
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_item.added",
             json!({
                 "output_index": self.rs_idx,
                 "item": { "id": self.rs_id, "type": "reasoning", "status": "in_progress", "summary": [] }
             }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.reasoning_summary_part.added",
             json!({
                 "item_id": self.rs_id,
@@ -950,7 +870,7 @@ impl SseTurnState {
         );
     }
 
-    fn close_reasoning(&mut self, emit_sse: &mut Option<EmitSseFn<'_>>, seq: &mut u64) {
+    fn close_reasoning(&mut self, emitter: &mut SseEmitter<'_>) {
         if !self.rs_open {
             return;
         }
@@ -958,40 +878,32 @@ impl SseTurnState {
         let full_rs = std::mem::take(&mut self.rs_buf);
         let part = json!({ "type": "summary_text", "text": full_rs });
         let item = json!({ "id": self.rs_id, "type": "reasoning", "status": "completed", "summary": [part] });
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.reasoning_summary_text.done",
             json!({ "item_id": self.rs_id, "output_index": self.rs_idx, "summary_index": 0, "text": full_rs }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.reasoning_summary_part.done",
             json!({ "item_id": self.rs_id, "output_index": self.rs_idx, "summary_index": 0, "part": part }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_item.done",
             json!({ "output_index": self.rs_idx, "item": item }),
         );
         self.output_items.push(item);
     }
 
-    fn open_message(&mut self, emit_sse: &mut Option<EmitSseFn<'_>>, seq: &mut u64) {
+    fn open_message(&mut self, emitter: &mut SseEmitter<'_>) {
         if self.msg_open {
             return;
         }
-        self.close_reasoning(emit_sse, seq);
+        self.close_reasoning(emitter);
         self.msg_open = true;
         self.msg_id = new_id("msg");
         self.msg_idx = self.output_index;
         self.output_index += 1;
         self.msg_buf.clear();
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_item.added",
             json!({
                 "output_index": self.msg_idx,
@@ -1004,9 +916,7 @@ impl SseTurnState {
                 }
             }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.content_part.added",
             json!({
                 "item_id": self.msg_id,
@@ -1017,7 +927,7 @@ impl SseTurnState {
         );
     }
 
-    fn close_message(&mut self, emit_sse: &mut Option<EmitSseFn<'_>>, seq: &mut u64) {
+    fn close_message(&mut self, emitter: &mut SseEmitter<'_>) {
         if !self.msg_open {
             return;
         }
@@ -1031,35 +941,24 @@ impl SseTurnState {
             "role": "assistant",
             "content": [part]
         });
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_text.done",
             json!({ "item_id": self.msg_id, "output_index": self.msg_idx, "content_index": 0, "text": full_txt }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.content_part.done",
             json!({ "item_id": self.msg_id, "output_index": self.msg_idx, "content_index": 0, "part": part }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_item.done",
             json!({ "output_index": self.msg_idx, "item": item }),
         );
         self.output_items.push(item);
     }
 
-    fn emit_tool_call(
-        &mut self,
-        tc: ParsedToolCall,
-        emit_sse: &mut Option<EmitSseFn<'_>>,
-        seq: &mut u64,
-    ) {
-        self.close_reasoning(emit_sse, seq);
-        self.close_message(emit_sse, seq);
+    fn emit_tool_call(&mut self, tc: ParsedToolCall, emitter: &mut SseEmitter<'_>) {
+        self.close_reasoning(emitter);
+        self.close_message(emitter);
         let fc_id = new_id("fc");
         let idx = self.output_index;
         self.output_index += 1;
@@ -1080,27 +979,19 @@ impl SseTurnState {
             "name": tc.name,
             "arguments": tc.arguments_json,
         });
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_item.added",
             json!({ "output_index": idx, "item": in_prog }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.function_call_arguments.delta",
             json!({ "item_id": fc_id, "output_index": idx, "delta": tc.arguments_json }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.function_call_arguments.done",
             json!({ "item_id": fc_id, "output_index": idx, "name": tc.name, "arguments": tc.arguments_json }),
         );
-        Self::emit(
-            emit_sse,
-            seq,
+        emitter.emit(
             "response.output_item.done",
             json!({ "output_index": idx, "item": done_item }),
         );
@@ -1108,20 +999,13 @@ impl SseTurnState {
         self.tool_calls_seen.push(tc);
     }
 
-    fn handle_events(
-        &mut self,
-        evs: Vec<StreamEvent>,
-        emit_sse: &mut Option<EmitSseFn<'_>>,
-        seq: &mut u64,
-    ) {
+    fn handle_events(&mut self, evs: Vec<StreamEvent>, emitter: &mut SseEmitter<'_>) {
         for ev in evs {
             match ev {
                 StreamEvent::ReasoningDelta(txt) => {
-                    self.open_reasoning(emit_sse, seq);
+                    self.open_reasoning(emitter);
                     self.rs_buf.push_str(&txt);
-                    Self::emit(
-                        emit_sse,
-                        seq,
+                    emitter.emit(
                         "response.reasoning_summary_text.delta",
                         json!({
                             "item_id": self.rs_id,
@@ -1132,11 +1016,9 @@ impl SseTurnState {
                     );
                 }
                 StreamEvent::TextDelta(txt) => {
-                    self.open_message(emit_sse, seq);
+                    self.open_message(emitter);
                     self.msg_buf.push_str(&txt);
-                    Self::emit(
-                        emit_sse,
-                        seq,
+                    emitter.emit(
                         "response.output_text.delta",
                         json!({
                             "item_id": self.msg_id,
@@ -1146,9 +1028,7 @@ impl SseTurnState {
                         }),
                     );
                 }
-                StreamEvent::ToolCall(tc) => {
-                    self.emit_tool_call(tc, emit_sse, seq);
-                }
+                StreamEvent::ToolCall(tc) => self.emit_tool_call(tc, emitter),
             }
         }
     }

@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_TOOL_NAMES: &[&str] = &["read", "bash", "edit", "write"];
-
 const PREAMBLE: &str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
 
 const CONTEXT_CANDIDATES: &[&str] = &[
@@ -24,8 +22,6 @@ pub struct SkillEntry {
     pub name: String,
     pub description: String,
     pub file_path: String,
-    pub base_dir: String,
-    pub body: String,
     pub disable_model_invocation: bool,
 }
 
@@ -119,9 +115,10 @@ fn xml_escape(s: &str) -> String {
 
 pub fn agent_dir() -> Option<PathBuf> {
     if let Ok(d) = std::env::var("PI_CODING_AGENT_DIR")
-        && !d.is_empty() {
-            return Some(PathBuf::from(d));
-        }
+        && !d.is_empty()
+    {
+        return Some(PathBuf::from(d));
+    }
     std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
@@ -132,12 +129,13 @@ fn find_context_file_in_dir(dir: &Path) -> Option<ContextFile> {
     for &cand in CONTEXT_CANDIDATES {
         let p = dir.join(cand);
         if p.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&p) {
-                return Some(ContextFile {
-                    path: p.to_string_lossy().replace('\\', "/"),
-                    content: strip_bom(&raw).to_string(),
-                });
-            }
+            && let Ok(raw) = std::fs::read_to_string(&p)
+        {
+            return Some(ContextFile {
+                path: p.to_string_lossy().replace('\\', "/"),
+                content: strip_bom(&raw).to_string(),
+            });
+        }
     }
     None
 }
@@ -148,14 +146,18 @@ fn find_context_file_in_dir(dir: &Path) -> Option<ContextFile> {
 pub fn load_project_context_files(cwd: &Path) -> Vec<ContextFile> {
     let mut out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |cf: ContextFile| {
+        let canon = std::fs::canonicalize(&cf.path).unwrap_or_else(|_| PathBuf::from(&cf.path));
+        if seen.insert(canon) {
+            out.push(cf);
+        }
+    };
 
     if let Some(adir) = agent_dir()
-        && let Some(cf) = find_context_file_in_dir(&adir) {
-            let canon = std::fs::canonicalize(&cf.path).unwrap_or_else(|_| PathBuf::from(&cf.path));
-            if seen.insert(canon) {
-                out.push(cf);
-            }
-        }
+        && let Some(cf) = find_context_file_in_dir(&adir)
+    {
+        push_unique(cf);
+    }
 
     let mut ancestors = Vec::new();
     let mut cur = cwd.to_path_buf();
@@ -168,32 +170,21 @@ pub fn load_project_context_files(cwd: &Path) -> Vec<ContextFile> {
             _ => break,
         }
     }
-    ancestors.reverse();
-
-    for cf in ancestors {
-        let canon = std::fs::canonicalize(&cf.path).unwrap_or_else(|_| PathBuf::from(&cf.path));
-        if seen.insert(canon) {
-            out.push(cf);
-        }
+    for cf in ancestors.into_iter().rev() {
+        push_unique(cf);
     }
 
     out
 }
 
-pub fn discover_custom_system_prompt(cwd: &Path) -> Option<String> {
-    let project_sys = cwd.join(".pi/SYSTEM.md");
-    if project_sys.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&project_sys)
-    {
-        let s = strip_bom(&raw);
-        if !s.trim().is_empty() {
-            return Some(s.to_string());
-        }
-    }
+fn discover_prompt_file(cwd: &Path, filename: &str) -> Option<String> {
+    let mut candidates = vec![cwd.join(".pi").join(filename)];
     if let Some(adir) = agent_dir() {
-        let global_sys = adir.join("SYSTEM.md");
-        if global_sys.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&global_sys)
+        candidates.push(adir.join(filename));
+    }
+    for path in candidates {
+        if path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&path)
         {
             let s = strip_bom(&raw);
             if !s.trim().is_empty() {
@@ -204,28 +195,12 @@ pub fn discover_custom_system_prompt(cwd: &Path) -> Option<String> {
     None
 }
 
+pub fn discover_custom_system_prompt(cwd: &Path) -> Option<String> {
+    discover_prompt_file(cwd, "SYSTEM.md")
+}
+
 pub fn discover_append_system_prompt(cwd: &Path) -> Option<String> {
-    let project_append = cwd.join(".pi/APPEND_SYSTEM.md");
-    if project_append.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&project_append)
-    {
-        let s = strip_bom(&raw);
-        if !s.trim().is_empty() {
-            return Some(s.to_string());
-        }
-    }
-    if let Some(adir) = agent_dir() {
-        let global_append = adir.join("APPEND_SYSTEM.md");
-        if global_append.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&global_append)
-        {
-            let s = strip_bom(&raw);
-            if !s.trim().is_empty() {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
+    discover_prompt_file(cwd, "APPEND_SYSTEM.md")
 }
 
 fn parse_skill_file(path: &Path) -> Option<SkillEntry> {
@@ -239,27 +214,25 @@ fn parse_skill_file(path: &Path) -> Option<SkillEntry> {
         .to_string();
     let mut description = String::new();
     let mut disable_model_invocation = false;
-    let mut body = text.to_string();
 
     if let Some(rest) = text.strip_prefix("---\n")
-        && let Some(end_idx) = rest.find("\n---") {
-            let fm = &rest[..end_idx];
-            body = rest[end_idx + 4..].trim_start_matches(['\r', '\n']).to_string();
-            for line in fm.lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let k = k.trim();
-                    let v = v.trim().trim_matches(['"', '\'']);
-                    match k {
-                        "name" if !v.is_empty() => name = v.to_string(),
-                        "description" => description = v.to_string(),
-                        "disable-model-invocation" => {
-                            disable_model_invocation = v.eq_ignore_ascii_case("true");
-                        }
-                        _ => {}
+        && let Some(end_idx) = rest.find("\n---")
+    {
+        for line in rest[..end_idx].lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim().trim_matches(['"', '\'']);
+                match k {
+                    "name" if !v.is_empty() => name = v.to_string(),
+                    "description" => description = v.to_string(),
+                    "disable-model-invocation" => {
+                        disable_model_invocation = v.eq_ignore_ascii_case("true");
                     }
+                    _ => {}
                 }
             }
         }
+    }
     if description.is_empty() {
         return None;
     }
@@ -267,11 +240,6 @@ fn parse_skill_file(path: &Path) -> Option<SkillEntry> {
         name,
         description,
         file_path: path.to_string_lossy().replace('\\', "/"),
-        base_dir: path
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default(),
-        body,
         disable_model_invocation,
     })
 }
@@ -286,9 +254,6 @@ pub fn load_skills(cwd: &Path) -> Vec<SkillEntry> {
     let mut out = Vec::new();
     let mut seen_names = HashSet::new();
     for root in dirs {
-        if !root.is_dir() {
-            continue;
-        }
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
@@ -297,11 +262,7 @@ pub fn load_skills(cwd: &Path) -> Vec<SkillEntry> {
         for p in paths {
             let skill_path = if p.is_dir() {
                 let cand = p.join("SKILL.md");
-                if cand.is_file() {
-                    Some(cand)
-                } else {
-                    None
-                }
+                cand.is_file().then_some(cand)
             } else if p.extension().and_then(|s| s.to_str()) == Some("md") {
                 Some(p)
             } else {
@@ -309,9 +270,10 @@ pub fn load_skills(cwd: &Path) -> Vec<SkillEntry> {
             };
             if let Some(sp) = skill_path
                 && let Some(entry) = parse_skill_file(&sp)
-                    && seen_names.insert(entry.name.clone()) {
-                        out.push(entry);
-                    }
+                && seen_names.insert(entry.name.clone())
+            {
+                out.push(entry);
+            }
         }
     }
     out
@@ -321,24 +283,19 @@ pub fn build_system_prompt(opts: &SystemPromptOptions) -> String {
     let mut sections: Vec<String> = Vec::new();
 
     // 1. preamble (raw text, NOT wrapped in XML)
-    let is_custom = opts
+    let custom = opts
         .custom_prompt
         .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    if let Some(custom) = &opts.custom_prompt {
-        if !custom.trim().is_empty() {
-            sections.push(strip_bom(custom).to_string());
-        } else {
-            sections.push(PREAMBLE.to_string());
-        }
+        .filter(|s| !s.trim().is_empty());
+    if let Some(custom) = custom {
+        sections.push(strip_bom(custom).to_string());
     } else {
         sections.push(PREAMBLE.to_string());
     }
 
     let has_tool = |t: &str| opts.selected_tools.iter().any(|s| s == t);
 
-    if !is_custom {
+    if custom.is_none() {
         // 2. <tools>
         let visible_lines: Vec<String> = opts
             .selected_tools
@@ -379,22 +336,23 @@ pub fn build_system_prompt(opts: &SystemPromptOptions) -> String {
 
         // 4. <docs> (optional if package_dir configured)
         if opts.include_docs
-            && let Some(pkg) = &opts.package_dir {
-                let base = pkg.to_string_lossy().replace('\\', "/");
-                let readme = format!("{base}/README.md");
-                let docs = format!("{base}/docs");
-                let examples = format!("{base}/examples");
-                let docs_body = format!(
-                    "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n\
-                     - Main documentation: {readme}\n\
-                     - Additional docs: {docs}\n\
-                     - Examples: {examples} (extensions, custom tools, SDK)\n\
-                     - When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n\
-                     - When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n\
-                     - Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
-                );
-                sections.push(wrap_section("docs", &docs_body));
-            }
+            && let Some(pkg) = &opts.package_dir
+        {
+            let base = pkg.to_string_lossy().replace('\\', "/");
+            let readme = format!("{base}/README.md");
+            let docs = format!("{base}/docs");
+            let examples = format!("{base}/examples");
+            let docs_body = format!(
+                "Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n\
+                 - Main documentation: {readme}\n\
+                 - Additional docs: {docs}\n\
+                 - Examples: {examples} (extensions, custom tools, SDK)\n\
+                 - When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n\
+                 - When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n\
+                 - Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."
+            );
+            sections.push(wrap_section("docs", &docs_body));
+        }
     }
 
     // 5. <addendum>
@@ -475,15 +433,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_4_tool_prompt_matches_pi_spec() {
-        let opts = SystemPromptOptions {
+    fn system_prompt_matches_pi_spec_with_and_without_grep() {
+        let mut opts = SystemPromptOptions {
             cwd: PathBuf::from("/workspace"),
-            selected_tools: vec![
-                "read".into(),
-                "bash".into(),
-                "edit".into(),
-                "write".into(),
-            ],
+            selected_tools: vec!["read".into(), "bash".into(), "edit".into(), "write".into()],
             custom_prompt: None,
             append_system_prompt: None,
             include_docs: false,
@@ -499,31 +452,15 @@ mod tests {
         assert!(prompt.starts_with(PREAMBLE));
         assert!(prompt.contains("- Use bash for file operations like ls, rg, find"));
         assert!(prompt.contains("- Use read to examine files instead of cat or sed."));
-        assert!(prompt.contains("<project_instructions path=\"/workspace/AGENTS.md\">\nRule A\n</project_instructions>"));
+        assert!(prompt.contains(
+            "<project_instructions path=\"/workspace/AGENTS.md\">\nRule A\n</project_instructions>"
+        ));
         assert!(prompt.ends_with("<cwd>\n/workspace\n</cwd>"));
-    }
 
-    #[test]
-    fn rules_omit_bash_file_ops_when_grep_enabled() {
-        let opts = SystemPromptOptions {
-            cwd: PathBuf::from("/workspace"),
-            selected_tools: vec![
-                "read".into(),
-                "bash".into(),
-                "edit".into(),
-                "write".into(),
-                "grep".into(),
-            ],
-            custom_prompt: None,
-            append_system_prompt: None,
-            include_docs: false,
-            package_dir: None,
-            expose_session_environment: true,
-            context_files: Some(vec![]),
-            skills: Some(vec![]),
-        };
-        let prompt = build_system_prompt(&opts);
-        assert!(!prompt.contains("Use bash for file operations"));
-        assert!(prompt.contains("- grep: Search file contents for patterns (respects .gitignore)"));
+        opts.selected_tools.push("grep".into());
+        opts.context_files = Some(vec![]);
+        let with_grep = build_system_prompt(&opts);
+        assert!(!with_grep.contains("Use bash for file operations"));
+        assert!(with_grep.contains("- grep: Search file contents for patterns (respects .gitignore)"));
     }
 }

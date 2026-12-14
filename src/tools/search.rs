@@ -12,6 +12,38 @@ use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, truncate_head, truncate_line,
 };
 
+fn parse_limit(args: &Value, default: usize) -> usize {
+    args.get("limit")
+        .and_then(|v| v.as_f64())
+        .map(|n| (n.floor() as isize).max(1) as usize)
+        .unwrap_or(default)
+}
+
+fn finish_truncated_list(
+    items: Vec<String>,
+    limit_notice: Option<String>,
+    extra_notice: Option<&str>,
+) -> ToolExecResult {
+    let raw = items.join("\n");
+    let trunc = truncate_head(&raw, usize::MAX, DEFAULT_MAX_BYTES);
+    let mut output = trunc.content;
+
+    let mut notices = Vec::new();
+    if let Some(n) = limit_notice {
+        notices.push(n);
+    }
+    if trunc.truncated {
+        notices.push("50.0KB limit reached".to_string());
+    }
+    if let Some(extra) = extra_notice {
+        notices.push(extra.to_string());
+    }
+    if !notices.is_empty() {
+        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
+    }
+    ToolExecResult::ok_text(output)
+}
+
 // ---------------------------------------------------------------------------
 // grep
 // ---------------------------------------------------------------------------
@@ -106,11 +138,7 @@ pub fn execute_grep(args: &Value, cwd: &Path) -> ToolExecResult {
         .and_then(|v| v.as_f64())
         .map(|n| n.max(0.0).floor() as usize)
         .unwrap_or(0);
-    let effective_limit = args
-        .get("limit")
-        .and_then(|v| v.as_f64())
-        .map(|n| (n.floor() as isize).max(1) as usize)
-        .unwrap_or(100);
+    let effective_limit = parse_limit(args, 100);
 
     let file_glob = match args.get("glob").and_then(|v| v.as_str()) {
         Some(g) if !g.is_empty() => match compile_file_glob(g) {
@@ -152,10 +180,9 @@ pub fn execute_grep(args: &Value, cwd: &Path) -> ToolExecResult {
                 let raw_match = if fg.has_slash {
                     fg.matcher.is_match(rel)
                 } else {
-                    p.file_name().map(|n| fg.matcher.is_match(n)).unwrap_or(false)
+                    p.file_name().is_some_and(|n| fg.matcher.is_match(n))
                 };
-                let keep = if fg.negated { !raw_match } else { raw_match };
-                if !keep {
+                if raw_match == fg.negated {
                     continue;
                 }
             }
@@ -174,18 +201,16 @@ pub fn execute_grep(args: &Value, cwd: &Path) -> ToolExecResult {
         let Ok(bytes) = std::fs::read(&file) else {
             continue;
         };
-        // Skip binary files (NUL byte in first 8KB)
         if bytes[..bytes.len().min(8192)].contains(&0) {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
-        let mut match_indices: Vec<usize> = Vec::new();
-        for (idx, line) in lines.iter().enumerate() {
-            if re.is_match(line) {
-                match_indices.push(idx);
-            }
-        }
+        let match_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| re.is_match(line).then_some(idx))
+            .collect();
         if match_indices.is_empty() {
             continue;
         }
@@ -221,17 +246,13 @@ pub fn execute_grep(args: &Value, cwd: &Path) -> ToolExecResult {
         for &m in &selected_matches {
             let lo = m.saturating_sub(context);
             let hi = (m + context).min(lines.len().saturating_sub(1));
-            for i in lo..=hi {
-                emitted_indices.insert(i);
-            }
+            emitted_indices.extend(lo..=hi);
         }
 
         for i in emitted_indices {
             let line = lines[i].trim_end_matches(['\r', '\n']);
             let (trunc_txt, was_trunc) = truncate_line(line, GREP_MAX_LINE_LENGTH);
-            if was_trunc {
-                any_line_truncated = true;
-            }
+            any_line_truncated |= was_trunc;
             let lnum = i + 1;
             if match_set.contains(&i) {
                 out_lines.push(format!("{display_path}:{lnum}: {trunc_txt}"));
@@ -249,28 +270,17 @@ pub fn execute_grep(args: &Value, cwd: &Path) -> ToolExecResult {
         return ToolExecResult::ok_text("No matches found");
     }
 
-    let raw_out = out_lines.join("\n");
-    let trunc = truncate_head(&raw_out, usize::MAX, DEFAULT_MAX_BYTES);
-    let mut output = trunc.content;
-
-    let mut notices = Vec::new();
-    if limit_reached {
-        notices.push(format!(
-            "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
-            effective_limit * 2
-        ));
-    }
-    if trunc.truncated {
-        notices.push("50.0KB limit reached".to_string());
-    }
-    if any_line_truncated {
-        notices.push("Some lines truncated to 500 chars. Use read tool to see full lines".to_string());
-    }
-    if !notices.is_empty() {
-        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
-    }
-
-    ToolExecResult::ok_text(output)
+    finish_truncated_list(
+        out_lines,
+        limit_reached.then(|| {
+            format!(
+                "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
+                effective_limit * 2
+            )
+        }),
+        any_line_truncated
+            .then_some("Some lines truncated to 500 chars. Use read tool to see full lines"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -314,11 +324,7 @@ pub fn execute_find(args: &Value, cwd: &Path) -> ToolExecResult {
     if !search_path.exists() {
         return ToolExecResult::err(format!("Path not found: {}", search_path.display()));
     }
-    let effective_limit = args
-        .get("limit")
-        .and_then(|v| v.as_f64())
-        .map(|n| (n.floor() as isize).max(1) as usize)
-        .unwrap_or(1000);
+    let effective_limit = parse_limit(args, 1000);
 
     let cleaned = pattern.strip_prefix("./").unwrap_or(pattern);
     let has_slash = cleaned.contains('/');
@@ -352,7 +358,7 @@ pub fn execute_find(args: &Value, cwd: &Path) -> ToolExecResult {
         let matched = if has_slash {
             matcher.is_match(&rel_posix)
         } else {
-            p.file_name().map(|n| matcher.is_match(n)).unwrap_or(false)
+            p.file_name().is_some_and(|n| matcher.is_match(n))
         };
         if matched {
             if results.len() >= effective_limit {
@@ -372,24 +378,16 @@ pub fn execute_find(args: &Value, cwd: &Path) -> ToolExecResult {
     }
 
     results.sort();
-    let raw = results.join("\n");
-    let trunc = truncate_head(&raw, usize::MAX, DEFAULT_MAX_BYTES);
-    let mut output = trunc.content;
-
-    let mut notices = Vec::new();
-    if limit_reached {
-        notices.push(format!(
-            "{effective_limit} results limit reached. Use limit={} for more, or refine pattern",
-            effective_limit * 2
-        ));
-    }
-    if trunc.truncated {
-        notices.push("50.0KB limit reached".to_string());
-    }
-    if !notices.is_empty() {
-        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
-    }
-    ToolExecResult::ok_text(output)
+    finish_truncated_list(
+        results,
+        limit_reached.then(|| {
+            format!(
+                "{effective_limit} results limit reached. Use limit={} for more, or refine pattern",
+                effective_limit * 2
+            )
+        }),
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -426,21 +424,17 @@ pub fn execute_ls(args: &Value, cwd: &Path) -> ToolExecResult {
     if !dir_path.is_dir() {
         return ToolExecResult::err(format!("Not a directory: {}", dir_path.display()));
     }
-    let effective_limit = args
-        .get("limit")
-        .and_then(|v| v.as_f64())
-        .map(|n| (n.floor() as isize).max(1) as usize)
-        .unwrap_or(500);
+    let effective_limit = parse_limit(args, 500);
 
     let read_dir = match std::fs::read_dir(&dir_path) {
         Ok(rd) => rd,
         Err(e) => return ToolExecResult::err(format!("Cannot read directory: {e}")),
     };
 
-    let mut names: Vec<String> = Vec::new();
-    for entry in read_dir.flatten() {
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
+    let mut names: Vec<String> = read_dir
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort_by(|a, b| {
         a.to_ascii_lowercase()
             .cmp(&b.to_ascii_lowercase())
@@ -454,41 +448,32 @@ pub fn execute_ls(args: &Value, cwd: &Path) -> ToolExecResult {
     let mut results = Vec::new();
     let mut limit_reached = false;
     for name in names {
-        let full = dir_path.join(&name);
-        let Ok(meta) = std::fs::metadata(&full) else {
+        let Ok(meta) = std::fs::metadata(dir_path.join(&name)) else {
             continue;
         };
         if results.len() >= effective_limit {
             limit_reached = true;
             break;
         }
-        if meta.is_dir() {
-            results.push(format!("{name}/"));
+        results.push(if meta.is_dir() {
+            format!("{name}/")
         } else {
-            results.push(name);
-        }
+            name
+        });
     }
 
     if results.is_empty() {
         return ToolExecResult::ok_text("(empty directory)");
     }
 
-    let raw = results.join("\n");
-    let trunc = truncate_head(&raw, usize::MAX, DEFAULT_MAX_BYTES);
-    let mut output = trunc.content;
-
-    let mut notices = Vec::new();
-    if limit_reached {
-        notices.push(format!(
-            "{effective_limit} entries limit reached. Use limit={} for more",
-            effective_limit * 2
-        ));
-    }
-    if trunc.truncated {
-        notices.push("50.0KB limit reached".to_string());
-    }
-    if !notices.is_empty() {
-        output.push_str(&format!("\n\n[{}]", notices.join(". ")));
-    }
-    ToolExecResult::ok_text(output)
+    finish_truncated_list(
+        results,
+        limit_reached.then(|| {
+            format!(
+                "{effective_limit} entries limit reached. Use limit={} for more",
+                effective_limit * 2
+            )
+        }),
+        None,
+    )
 }

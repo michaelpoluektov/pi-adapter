@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -130,17 +131,15 @@ fn normalize_for_fuzzy(s: &str) -> String {
         .join("\n")
 }
 
-fn count_occurrences_fuzzy(content: &str, old_text: &str) -> usize {
-    let fuzzy_content = normalize_for_fuzzy(content);
-    let fuzzy_old = normalize_for_fuzzy(old_text);
-    if fuzzy_old.is_empty() {
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
         return 0;
     }
     let mut count = 0;
     let mut start = 0;
-    while let Some(pos) = fuzzy_content[start..].find(&fuzzy_old) {
+    while let Some(pos) = haystack[start..].find(needle) {
         count += 1;
-        start += pos + fuzzy_old.len();
+        start += pos + needle.len();
     }
     count
 }
@@ -408,9 +407,15 @@ pub fn execute(raw_args: &Value, cwd: &Path) -> ToolExecResult {
     } else {
         lf_content.clone()
     };
+    let fuzzy_base: Cow<'_, str> = if used_fuzzy {
+        Cow::Borrowed(replacement_base.as_str())
+    } else {
+        Cow::Owned(normalize_for_fuzzy(&replacement_base))
+    };
 
     let mut matched: Vec<Replacement> = Vec::with_capacity(total_edits);
     for (i, (old_lf, new_lf)) in normalized_edits.iter().enumerate() {
+        let mut fuzzy_old_cache: Option<String> = None;
         let (found_pos, match_len) = if let Some(pos) = replacement_base.find(old_lf.as_str()) {
             (pos, old_lf.len())
         } else {
@@ -418,7 +423,9 @@ pub fn execute(raw_args: &Value, cwd: &Path) -> ToolExecResult {
             if !fuzzy_old.is_empty()
                 && let Some(pos) = replacement_base.find(fuzzy_old.as_str())
             {
-                (pos, fuzzy_old.len())
+                let len = fuzzy_old.len();
+                fuzzy_old_cache = Some(fuzzy_old);
+                (pos, len)
             } else {
                 let msg = if total_edits == 1 {
                     format!(
@@ -433,7 +440,8 @@ pub fn execute(raw_args: &Value, cwd: &Path) -> ToolExecResult {
             }
         };
 
-        let occurrences = count_occurrences_fuzzy(&replacement_base, old_lf);
+        let fuzzy_old = fuzzy_old_cache.unwrap_or_else(|| normalize_for_fuzzy(old_lf));
+        let occurrences = count_occurrences(&fuzzy_base, &fuzzy_old);
         if occurrences > 1 {
             let msg = if total_edits == 1 {
                 format!(

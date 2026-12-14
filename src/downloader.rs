@@ -1,10 +1,9 @@
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
-use std::time::Instant;
 
-use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use tokio::process::Command;
 
 use crate::config::{DownloadArgs, default_weights_dir};
 
@@ -135,10 +134,7 @@ pub async fn run_download_weights(args: DownloadArgs) -> Result<(), String> {
         .map_err(|e| format!("Failed to create {}: {e}", target_dir.display()))?;
 
     let hf_token = std::env::var("HF_TOKEN").ok().filter(|s| !s.is_empty());
-    let client = reqwest::Client::builder()
-        .user_agent(format!("chardx/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let ua = format!("chardx/{}", env!("CARGO_PKG_VERSION"));
 
     for item in &items {
         let dst = target_dir.join(item.name);
@@ -169,21 +165,20 @@ pub async fn run_download_weights(args: DownloadArgs) -> Result<(), String> {
 
         if let Some(copy_dir) = &args.copy_from {
             let src = copy_dir.join(item.name);
-            if src.is_file() {
-                let src_bytes = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-                if src_bytes == item.expected_bytes {
-                    println!("[copy] {} <- {}", item.name, src.display());
-                    std::fs::copy(&src, &part)
-                        .map_err(|e| format!("copy {} -> {}: {e}", src.display(), part.display()))?;
-                    if !args.skip_verify {
-                        println!("[verify] {} ...", item.name);
-                        verify_sha(&part, item.expected_sha256)?;
-                    }
-                    std::fs::rename(&part, &dst)
-                        .map_err(|e| format!("rename {}: {e}", dst.display()))?;
-                    println!("[ok] {}", item.name);
-                    continue;
+            if src.is_file()
+                && std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0) == item.expected_bytes
+            {
+                println!("[copy] {} <- {}", item.name, src.display());
+                std::fs::copy(&src, &part)
+                    .map_err(|e| format!("copy {} -> {}: {e}", src.display(), part.display()))?;
+                if !args.skip_verify {
+                    println!("[verify] {} ...", item.name);
+                    verify_sha(&part, item.expected_sha256)?;
                 }
+                std::fs::rename(&part, &dst)
+                    .map_err(|e| format!("rename {}: {e}", dst.display()))?;
+                println!("[ok] {}", item.name);
+                continue;
             }
         }
 
@@ -198,65 +193,41 @@ pub async fn run_download_weights(args: DownloadArgs) -> Result<(), String> {
             item.name,
             (item.expected_bytes as f64) / (1024.0 * 1024.0),
             if existing > 0 {
-                format!(" resuming at {:.2} MiB", (existing as f64) / (1024.0 * 1024.0))
+                format!(
+                    " resuming at {:.2} MiB",
+                    (existing as f64) / (1024.0 * 1024.0)
+                )
             } else {
                 String::new()
             }
         );
 
         if existing < item.expected_bytes {
-            let mut req = client.get(&item.url);
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-L",
+                "-f",
+                "-C",
+                "-",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "-A",
+                &ua,
+            ]);
             if let Some(tok) = &hf_token {
-                req = req.bearer_auth(tok);
+                cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
             }
-            if existing > 0 {
-                req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
-            }
-            let resp = req
-                .send()
+            cmd.arg("-o").arg(&part).arg(&item.url);
+
+            let status = cmd
+                .status()
                 .await
-                .map_err(|e| format!("GET {}: {e}", item.url))?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!("GET {} returned HTTP {status}", item.url));
+                .map_err(|e| format!("Failed to spawn curl for {}: {e}", item.name))?;
+            if !status.success() {
+                return Err(format!("curl failed for {} ({status})", item.url));
             }
-
-            let mut file = if existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
-                OpenOptions::new()
-                    .append(true)
-                    .open(&part)
-                    .map_err(|e| format!("open append {}: {e}", part.display()))?
-            } else {
-                existing = 0;
-                File::create(&part).map_err(|e| format!("create {}: {e}", part.display()))?
-            };
-
-            let mut downloaded = existing;
-            let t0 = Instant::now();
-            let mut last_print = Instant::now();
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| format!("stream {}: {e}", item.name))?;
-                file.write_all(&bytes)
-                    .map_err(|e| format!("write {}: {e}", part.display()))?;
-                downloaded += bytes.len() as u64;
-                if last_print.elapsed().as_millis() >= 200 || downloaded >= item.expected_bytes {
-                    last_print = Instant::now();
-                    let pct = (downloaded as f64) / (item.expected_bytes.max(1) as f64) * 100.0;
-                    let mbps = ((downloaded.saturating_sub(existing)) as f64)
-                        / (1024.0 * 1024.0)
-                        / t0.elapsed().as_secs_f64().max(0.01);
-                    eprint!(
-                        "\r  {:<34} {:5.1}%  {:7.1}/{:.1} MiB  {:5.1} MiB/s",
-                        item.name,
-                        pct,
-                        (downloaded as f64) / (1024.0 * 1024.0),
-                        (item.expected_bytes as f64) / (1024.0 * 1024.0),
-                        mbps
-                    );
-                }
-            }
-            eprintln!();
         }
 
         let got_bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);

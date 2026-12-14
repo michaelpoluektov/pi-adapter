@@ -11,8 +11,9 @@ use tokio::sync::watch;
 
 use crate::engine::{
     DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, EngineLaunchConfig,
-    LoadProgressUpdate, LoadResult, PrefillProgress, PrefillResult, SaveResult, SubprocessEngine,
+    LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine,
 };
+use crate::util::{round1, round2};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryCheck {
@@ -55,7 +56,8 @@ impl Default for LoadProgressSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveMetricsSnapshot {
     pub generating: bool,
     pub phase: String, // "idle" | "prefill" | "decode"
@@ -73,17 +75,9 @@ pub struct LiveMetricsSnapshot {
 impl LiveMetricsSnapshot {
     pub fn idle(max_ctx: usize) -> Self {
         Self {
-            generating: false,
             phase: "idle".to_string(),
-            used_tokens: 0,
             max_ctx,
-            cached_tokens: 0,
-            prefill_done: 0,
-            prefill_total: 0,
-            output_tokens: 0,
-            prefill_tps: 0.0,
-            decode_tps: 0.0,
-            live_tps: 0.0,
+            ..Self::default()
         }
     }
 }
@@ -124,14 +118,6 @@ impl ManagerError {
             ManagerError::Engine(e) => e.message.clone(),
         }
     }
-
-    pub fn code(&self) -> &str {
-        match self {
-            ManagerError::InsufficientMemory(_) => "insufficient_memory",
-            ManagerError::InvalidArg(_) => "invalid_request_error",
-            ManagerError::Engine(e) => &e.code,
-        }
-    }
 }
 
 pub fn read_proc_meminfo(path: &Path) -> HashMap<String, u64> {
@@ -146,14 +132,13 @@ pub fn read_proc_meminfo(path: &Path) -> HashMap<String, u64> {
         if matches!(
             k,
             "MemTotal" | "MemAvailable" | "MemFree" | "SwapTotal" | "SwapFree"
-        )
-            && let Some(kb) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                out.insert(k.to_string(), kb / 1024);
-            }
+        ) && let Some(kb) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            out.insert(k.to_string(), kb / 1024);
+        }
     }
     out
 }
@@ -162,30 +147,20 @@ pub fn estimate_required_mib(cfg: &EngineLaunchConfig, override_mib: u64) -> u64
     if override_mib > 0 {
         return override_mib;
     }
-    let mut mib: u64 = 0;
-    match std::fs::metadata(&cfg.model_path) {
-        Ok(meta) => {
-            let mut model_mib = meta.len() / (1024 * 1024);
-            if cfg.embed_io == "disk" {
-                model_mib = model_mib.saturating_sub(920);
-            }
-            mib = mib.saturating_add(model_mib);
-        }
-        Err(_) => {
-            mib = mib.saturating_add((cfg.pool_mib as u64).saturating_sub(1536));
-        }
+    let mut mib = cfg.expected_weight_bytes() / (1024 * 1024);
+    if std::fs::metadata(&cfg.model_path).is_err() {
+        mib = mib.saturating_add((cfg.pool_mib as u64).saturating_sub(1536));
     }
-    if let Some(mtp) = &cfg.mtp_path {
-        match std::fs::metadata(mtp) {
-            Ok(meta) => mib = mib.saturating_add(meta.len() / (1024 * 1024)),
-            Err(_) => mib = mib.saturating_add(360),
-        }
+    if let Some(mtp) = &cfg.mtp_path
+        && std::fs::metadata(mtp).is_err()
+    {
+        mib = mib.saturating_add(360);
     }
     let kv_scale = if cfg.kv_format == "fp16" { 2.0 } else { 1.0 };
     let ctx_scale = ((cfg.max_ctx as f64) / 32768.0).max(1.0);
     let overhead_mib = (2700.0 + 600.0 * kv_scale * ctx_scale) as u64;
-    mib = mib.saturating_add(overhead_mib);
-    mib.clamp(256, (cfg.pool_mib as u64).saturating_add(512))
+    mib.saturating_add(overhead_mib)
+        .clamp(256, (cfg.pool_mib as u64).saturating_add(512))
 }
 
 pub type EngineFactory = Arc<
@@ -289,8 +264,6 @@ impl EngineManager {
         let static_info = EngineInfo {
             max_ctx: launch_cfg.max_ctx,
             kv_pages: 0,
-            chunk: launch_cfg.chunk,
-            vocab: 248320,
             spec: if launch_cfg.mtp_path.is_some() && launch_cfg.spec > 0 {
                 "mtp".to_string()
             } else {
@@ -303,7 +276,6 @@ impl EngineManager {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string(),
-            raw_info: HashMap::new(),
         };
 
         let (progress_tx, _) = watch::channel(LoadProgressSnapshot::default());
@@ -390,13 +362,14 @@ impl EngineManager {
         let mut snap = self.progress_tx.borrow().clone();
         if snap.state == "loading"
             && let Ok(st) = self.state.lock()
-                && let Some(t0) = st.load_started {
-                    let elapsed = t0.elapsed().as_secs_f64();
-                    snap.elapsed_s = (elapsed * 100.0).round() / 100.0;
-                    if snap.done_bytes > 0 && elapsed > 0.01 {
-                        snap.bytes_per_sec = (snap.done_bytes as f64) / elapsed;
-                    }
-                }
+            && let Some(t0) = st.load_started
+        {
+            let elapsed = t0.elapsed().as_secs_f64();
+            snap.elapsed_s = round2(elapsed);
+            if snap.done_bytes > 0 && elapsed > 0.01 {
+                snap.bytes_per_sec = (snap.done_bytes as f64) / elapsed;
+            }
+        }
         snap
     }
 
@@ -455,7 +428,8 @@ impl EngineManager {
         let expired: Vec<String> = st
             .leases
             .iter()
-            .filter_map(|(cid, &exp)| if now >= exp { Some(cid.clone()) } else { None })
+            .filter(|&(_, &exp)| now >= exp)
+            .map(|(cid, _)| cid.clone())
             .collect();
         for cid in expired {
             st.leases.remove(&cid);
@@ -489,10 +463,12 @@ impl EngineManager {
             let mut lease_ids: Vec<String> = st.leases.keys().cloned().collect();
             lease_ids.sort();
             let mut grace_rem = 0.0;
-            if loaded && lease_ids.is_empty()
-                && let Some(t0) = st.last_zero_leases {
-                    grace_rem = (self.lease_grace_s - now.duration_since(t0).as_secs_f64()).max(0.0);
-                }
+            if loaded
+                && lease_ids.is_empty()
+                && let Some(t0) = st.last_zero_leases
+            {
+                grace_rem = (self.lease_grace_s - now.duration_since(t0).as_secs_f64()).max(0.0);
+            }
             (
                 loaded,
                 loading,
@@ -505,20 +481,19 @@ impl EngineManager {
             )
         };
 
-        let mc = self.check_memory();
         EngineStatusPayload {
             loaded,
             loading,
             active_leases: lease_ids.len(),
             leases: lease_ids,
             lease_grace_s: self.lease_grace_s,
-            grace_remaining_s: (grace_remaining * 100.0).round() / 100.0,
+            grace_remaining_s: round2(grace_remaining),
             idle_timeout_s: self.idle_timeout_s,
             loaded_at,
             load_count,
             unload_count,
             last_unload_reason: last_reason,
-            memory: Some(mc),
+            memory: Some(self.check_memory()),
             load_progress: self.current_progress(),
             metrics: self.current_metrics(),
         }
@@ -579,8 +554,7 @@ impl EngineManager {
         let should_immediate_unload = {
             let mut st = self.state.lock().unwrap();
             Self::prune_expired_leases_locked(&mut st, now);
-            let existed = st.leases.remove(cid).is_some();
-            if existed {
+            if st.leases.remove(cid).is_some() {
                 info!(
                     "Engine lease released: client_id={} (active={})",
                     cid,
@@ -644,13 +618,8 @@ impl EngineManager {
         let _ = self.progress_tx.send_replace(LoadProgressSnapshot {
             state: "loading".to_string(),
             stage: "init".to_string(),
-            done_bytes: 0,
             total_bytes: expected_bytes,
-            percent: 0.0,
-            exact: false,
-            elapsed_s: 0.0,
-            bytes_per_sec: 0.0,
-            error: None,
+            ..LoadProgressSnapshot::default()
         });
 
         info!("Loading qwen4-engine (reason={}, force={})...", reason, force);
@@ -672,9 +641,9 @@ impl EngineManager {
                 stage: upd.stage,
                 done_bytes: upd.done_bytes,
                 total_bytes: upd.total_bytes,
-                percent: (pct * 10.0).round() / 10.0,
+                percent: round1(pct),
                 exact: upd.exact,
-                elapsed_s: (elapsed * 100.0).round() / 100.0,
+                elapsed_s: round2(elapsed),
                 bytes_per_sec: bps,
                 error: None,
             });
@@ -692,13 +661,10 @@ impl EngineManager {
                 let _ = self.progress_tx.send_replace(LoadProgressSnapshot {
                     state: "error".to_string(),
                     stage: "error".to_string(),
-                    done_bytes: 0,
                     total_bytes: expected_bytes,
-                    percent: 0.0,
-                    exact: false,
-                    elapsed_s: (elapsed * 100.0).round() / 100.0,
-                    bytes_per_sec: 0.0,
+                    elapsed_s: round2(elapsed),
                     error: Some(err.message.clone()),
+                    ..LoadProgressSnapshot::default()
                 });
                 return Err(ManagerError::Engine(err));
             }
@@ -724,9 +690,7 @@ impl EngineManager {
                 st.last_zero_leases = Some(now_mono);
             }
         }
-        self.update_metrics(|m| {
-            m.max_ctx = eng_info.max_ctx;
-        });
+        self.update_metrics(|m| m.max_ctx = eng_info.max_ctx);
         let (final_total, was_exact) = {
             let cur = self.progress_tx.borrow();
             (cur.total_bytes.max(expected_bytes), cur.exact)
@@ -738,7 +702,7 @@ impl EngineManager {
             total_bytes: final_total,
             percent: 100.0,
             exact: was_exact,
-            elapsed_s: (dt * 100.0).round() / 100.0,
+            elapsed_s: round2(dt),
             bytes_per_sec: if dt > 0.01 {
                 (final_total as f64) / dt
             } else {
@@ -832,11 +796,8 @@ impl EngineManager {
                 None
             } else if st.leases.is_empty() {
                 if let Some(t0) = st.last_zero_leases {
-                    if now.duration_since(t0).as_secs_f64() >= self.lease_grace_s {
-                        Some(("leases_released", false))
-                    } else {
-                        None
-                    }
+                    (now.duration_since(t0).as_secs_f64() >= self.lease_grace_s)
+                        .then_some(("leases_released", false))
                 } else {
                     st.last_zero_leases = Some(now);
                     None
@@ -920,37 +881,31 @@ impl EngineClient for EngineManager {
         self.require_live_engine()?.slot_reset(slot)
     }
 
-    fn slot_truncate(&self, slot: usize, new_pos: usize) -> Result<usize, EngineError> {
-        self.require_live_engine()?.slot_truncate(slot, new_pos)
-    }
-
-    fn gdn_save(&self, slot: usize, path: &Path) -> Result<SaveResult, EngineError> {
+    fn gdn_save(&self, slot: usize, path: &Path) -> Result<(), EngineError> {
         self.require_live_engine()?.gdn_save(slot, path)
     }
 
-    fn gdn_load(&self, slot: usize, path: &Path) -> Result<LoadResult, EngineError> {
+    fn gdn_load(&self, slot: usize, path: &Path) -> Result<(), EngineError> {
         self.require_live_engine()?.gdn_load(slot, path)
     }
 
-    fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<SaveResult, EngineError> {
+    fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<usize, EngineError> {
         self.require_live_engine()?.kv_save(slot, path, from_page)
     }
 
-    fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<LoadResult, EngineError> {
+    fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<(), EngineError> {
         self.require_live_engine()?.kv_load(slot, path, pages)
     }
 
     fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
-        let eng = self.state.lock().unwrap().engine.clone();
-        match eng {
+        match self.state.lock().unwrap().engine.clone() {
             Some(e) => e.mem_stats(),
             None => Ok(HashMap::new()),
         }
     }
 
     fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
-        let eng = self.state.lock().unwrap().engine.clone();
-        match eng {
+        match self.state.lock().unwrap().engine.clone() {
             Some(e) => e.vision_status(),
             None => Ok(HashMap::new()),
         }

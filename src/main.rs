@@ -8,7 +8,7 @@ use clap::Parser;
 use log::{Level, LevelFilter, Metadata, Record, info};
 use tokio::net::TcpListener;
 
-use chardx::config::{Cli, Commands, CompatDaemonCli, DaemonArgs};
+use chardx::config::{Cli, Commands, DaemonArgs};
 use chardx::downloader::run_download_weights;
 use chardx::engine::{EngineClient, EngineLaunchConfig};
 use chardx::manager::{EngineManager, EngineManagerOptions};
@@ -30,7 +30,7 @@ impl log::Log for SimpleStderrLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let ts = chardx::util::local_timestamp();
         let lvl = match record.level() {
             Level::Error => "ERROR",
             Level::Warn => "WARN",
@@ -204,11 +204,14 @@ async fn main() {
     let prog = invoked_as_basename();
     let res = if prog == "qwen4-harness" {
         let mut argv: Vec<String> = std::env::args().collect();
-        if matches!(argv.get(1).map(String::as_str), Some("daemon" | "serve")) {
-            argv.remove(1);
+        if !matches!(argv.get(1).map(String::as_str), Some("daemon" | "serve")) {
+            argv.insert(1, "daemon".to_string());
         }
-        let compat = CompatDaemonCli::parse_from(argv);
-        run_daemon(compat.daemon).await
+        let cli = Cli::parse_from(argv);
+        match cli.command {
+            Some(Commands::Daemon(d)) => run_daemon(*d).await,
+            _ => unreachable!(),
+        }
     } else if prog == "qwen4-download-weights" {
         let mut argv: Vec<String> = std::env::args().collect();
         if argv.get(1).map(String::as_str) != Some("download-weights") {

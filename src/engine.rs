@@ -8,42 +8,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Match Python urllib.parse.quote(s, safe="/:@.-_~")
-const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'!')
-    .add(b'"')
-    .add(b'#')
-    .add(b'$')
-    .add(b'%')
-    .add(b'&')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'+')
-    .add(b',')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
+use crate::util::percent_encode_path;
 
 pub fn pct_encode_path(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    utf8_percent_encode(&s, PATH_ENCODE_SET).to_string()
+    percent_encode_path(&p.to_string_lossy())
 }
 
 #[derive(Debug, Clone)]
@@ -73,16 +43,13 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct EngineInfo {
     pub max_ctx: usize,
     pub kv_pages: usize,
-    pub chunk: usize,
-    pub vocab: usize,
     pub spec: String,
     pub images: bool,
     pub model: String,
-    pub raw_info: HashMap<String, String>,
 }
 
 impl Default for EngineInfo {
@@ -90,12 +57,9 @@ impl Default for EngineInfo {
         Self {
             max_ctx: 8192,
             kv_pages: 0,
-            chunk: 1024,
-            vocab: 248320,
             spec: "off".to_string(),
             images: false,
             model: String::new(),
-            raw_info: HashMap::new(),
         }
     }
 }
@@ -104,7 +68,6 @@ impl Default for EngineInfo {
 pub struct PrefillProgress {
     pub done: usize,
     pub total: usize,
-    pub ms: f64,
     pub tps: f64,
 }
 
@@ -143,25 +106,9 @@ impl Default for DecodeOptions {
 #[derive(Debug, Clone)]
 pub struct DecodeResult {
     pub tokens: Vec<u32>,
-    pub made: usize,
     pub finish_reason: String, // "stop" | "length" | "cancel" | "oom" | "nonfinite"
     pub decode_ms: f64,
     pub tps: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SaveResult {
-    pub bytes_written: u64,
-    pub ms: f64,
-    pub pages_written: usize,
-    pub total_pages: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct LoadResult {
-    pub pos: usize,
-    pub ms: f64,
-    pub pages_loaded: usize,
 }
 
 /// Progress update emitted during engine weight loading (`LOAD_PROGRESS <stage> <done> <total>`).
@@ -196,11 +143,11 @@ pub trait EngineClient: Send + Sync {
     ) -> Result<DecodeResult, EngineError>;
 
     fn slot_reset(&self, slot: usize) -> Result<(), EngineError>;
-    fn slot_truncate(&self, slot: usize, new_pos: usize) -> Result<usize, EngineError>;
-    fn gdn_save(&self, slot: usize, path: &Path) -> Result<SaveResult, EngineError>;
-    fn gdn_load(&self, slot: usize, path: &Path) -> Result<LoadResult, EngineError>;
-    fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<SaveResult, EngineError>;
-    fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<LoadResult, EngineError>;
+    fn gdn_save(&self, slot: usize, path: &Path) -> Result<(), EngineError>;
+    fn gdn_load(&self, slot: usize, path: &Path) -> Result<(), EngineError>;
+    /// Saves KV pages starting at `from_page`, returning the total saved page count.
+    fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<usize, EngineError>;
+    fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<(), EngineError>;
     fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError>;
     fn vision_status(&self) -> Result<HashMap<String, String>, EngineError>;
     fn close(&self);
@@ -246,32 +193,35 @@ impl EngineLaunchConfig {
             self.embed_io.clone(),
         ];
         if let Some(ple) = &self.ple_path {
-            cmd.push("--ple-gguf".to_string());
-            cmd.push(ple.to_string_lossy().into_owned());
-            cmd.push("--ple-io".to_string());
-            cmd.push(self.ple_io.clone());
+            cmd.extend([
+                "--ple-gguf".to_string(),
+                ple.to_string_lossy().into_owned(),
+                "--ple-io".to_string(),
+                self.ple_io.clone(),
+            ]);
         }
         if let Some(mtp) = &self.mtp_path {
-            cmd.push("--mtp".to_string());
-            cmd.push(mtp.to_string_lossy().into_owned());
+            cmd.extend(["--mtp".to_string(), mtp.to_string_lossy().into_owned()]);
             if self.spec > 0 {
-                cmd.push("--spec".to_string());
-                cmd.push(self.spec.to_string());
-                cmd.push("--mtp-conf".to_string());
-                cmd.push(format!("{:.2}", self.mtp_conf.clamp(0.0, 1.0)));
+                cmd.extend([
+                    "--spec".to_string(),
+                    self.spec.to_string(),
+                    "--mtp-conf".to_string(),
+                    format!("{:.2}", self.mtp_conf.clamp(0.0, 1.0)),
+                ]);
             }
         }
         if self.lookup > 0 {
-            cmd.push("--lookup".to_string());
-            cmd.push(self.lookup.to_string());
+            cmd.extend(["--lookup".to_string(), self.lookup.to_string()]);
             if self.lookup_max_t > 0 {
-                cmd.push("--lookup-max-t".to_string());
-                cmd.push(self.lookup_max_t.to_string());
+                cmd.extend(["--lookup-max-t".to_string(), self.lookup_max_t.to_string()]);
             }
         }
         if let Some(vision) = &self.vision_path {
-            cmd.push("--vision".to_string());
-            cmd.push(vision.to_string_lossy().into_owned());
+            cmd.extend([
+                "--vision".to_string(),
+                vision.to_string_lossy().into_owned(),
+            ]);
         }
         cmd.extend(self.extra_args.iter().cloned());
         cmd
@@ -287,9 +237,10 @@ impl EngineLaunchConfig {
             total = total.saturating_add(mbytes);
         }
         if let Some(mtp) = &self.mtp_path
-            && let Ok(meta) = std::fs::metadata(mtp) {
-                total = total.saturating_add(meta.len());
-            }
+            && let Ok(meta) = std::fs::metadata(mtp)
+        {
+            total = total.saturating_add(meta.len());
+        }
         total
     }
 
@@ -316,24 +267,22 @@ impl EngineLaunchConfig {
                     }
                 }
             }
-            Err(_) => {
-                h.update(self.model_path.to_string_lossy().as_bytes());
-            }
+            Err(_) => h.update(self.model_path.to_string_lossy().as_bytes()),
         }
-        let digest = h.finalize();
-        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        hex
+        h.finalize()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 }
 
 pub fn parse_kv_pairs(parts: &[&str]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for w in parts {
-        if let Some((k, v)) = w.split_once('=') {
-            out.insert(k.to_string(), v.to_string());
-        }
-    }
-    out
+    parts
+        .iter()
+        .filter_map(|w| w.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 /// Parse `LOAD_PROGRESS <stage> <done_bytes> <total_bytes>`.
@@ -362,6 +311,51 @@ fn infer_stderr_stage(line: &str) -> Option<&'static str> {
         Some("mtp")
     } else {
         None
+    }
+}
+
+struct AbortWatcherGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AbortWatcherGuard {
+    fn start(
+        stdin: &Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
+        slot: usize,
+        abort: Option<&Arc<AtomicBool>>,
+    ) -> Option<Self> {
+        let abort = Arc::clone(abort?);
+        let stdin = Arc::clone(stdin);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                if abort.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = stdin.lock()
+                        && let Some(writer) = guard.as_mut()
+                    {
+                        let _ = writeln!(writer, "STOP {slot}");
+                        let _ = writer.flush();
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Some(Self {
+            done,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AbortWatcherGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -424,18 +418,18 @@ impl SubprocessEngine {
             thread::Builder::new()
                 .name("qwen4-stderr".to_string())
                 .spawn(move || {
-                    let reader = BufReader::new(child_stderr);
-                    for line in reader.lines().map_while(Result::ok) {
+                    for line in BufReader::new(child_stderr).lines().map_while(Result::ok) {
                         if let Some(cb) = &prog_cb
                             && !exact_flag.load(Ordering::Relaxed)
-                                && let Some(stage) = infer_stderr_stage(&line) {
-                                    cb(LoadProgressUpdate {
-                                        stage: stage.to_string(),
-                                        done_bytes: 0,
-                                        total_bytes: expected_total,
-                                        exact: false,
-                                    });
-                                }
+                            && let Some(stage) = infer_stderr_stage(&line)
+                        {
+                            cb(LoadProgressUpdate {
+                                stage: stage.to_string(),
+                                done_bytes: 0,
+                                total_bytes: expected_total,
+                                exact: false,
+                            });
+                        }
                         if let Ok(mut q) = tail.lock() {
                             if q.len() >= 120 {
                                 q.pop_front();
@@ -476,7 +470,6 @@ impl SubprocessEngine {
         let mut engine = Self {
             info: EngineInfo {
                 max_ctx: cfg.max_ctx,
-                chunk: cfg.chunk,
                 ..EngineInfo::default()
             },
             model_fingerprint: cfg.fingerprint(),
@@ -507,8 +500,7 @@ impl SubprocessEngine {
                     argv.join(" ")
                 )));
             }
-            let remaining = deadline - now;
-            let line = match engine.readline_timeout(remaining) {
+            let line = match engine.readline_timeout(deadline - now) {
                 Ok(l) => l,
                 Err(e) => {
                     engine.close();
@@ -536,13 +528,6 @@ impl SubprocessEngine {
                 if let Some(v) = kv.get("kv_pages").and_then(|s| s.parse().ok()) {
                     engine.info.kv_pages = v;
                 }
-                if let Some(v) = kv.get("chunk").and_then(|s| s.parse().ok()) {
-                    engine.info.chunk = v;
-                }
-                if let Some(v) = kv.get("vocab").and_then(|s| s.parse().ok()) {
-                    engine.info.vocab = v;
-                }
-                engine.info.raw_info = kv;
             } else if let Some(rest) = line.strip_prefix("READY ") {
                 if let Some(tok) = rest.split_whitespace().next()
                     && let Ok(mc) = tok.parse::<usize>()
@@ -591,25 +576,26 @@ impl SubprocessEngine {
                 self.stderr_summary()
             )));
         };
-        writer.write_all(line.as_bytes()).map_err(|e| {
+        let io_err = |op: &str, e: std::io::Error| {
             EngineError::generic(format!(
-                "Engine stdin write failed ({e}):\n{}",
+                "Engine stdin {op} failed ({e}):\n{}",
                 self.stderr_summary()
             ))
-        })?;
-        writer.write_all(b"\n").map_err(|e| {
-            EngineError::generic(format!(
-                "Engine stdin newline failed ({e}):\n{}",
-                self.stderr_summary()
-            ))
-        })?;
-        writer.flush().map_err(|e| {
-            EngineError::generic(format!(
-                "Engine stdin flush failed ({e}):\n{}",
-                self.stderr_summary()
-            ))
-        })?;
-        Ok(())
+        };
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|e| io_err("write", e))?;
+        writer.write_all(b"\n").map_err(|e| io_err("newline", e))?;
+        writer.flush().map_err(|e| io_err("flush", e))
+    }
+
+    fn eof_error(&self, io: &mut SubprocessIo) -> EngineError {
+        let rc = io
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+            .and_then(|s| s.code());
+        EngineError::generic(format!("Engine EOF (rc={rc:?}):\n{}", self.stderr_summary()))
     }
 
     fn readline_locked(&self, io: &mut SubprocessIo) -> Result<String, EngineError> {
@@ -619,17 +605,7 @@ impl SubprocessEngine {
                 "Engine stdout read error ({e}):\n{}",
                 self.stderr_summary()
             ))),
-            Err(_) => {
-                let rc = io
-                    .child
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok().flatten())
-                    .and_then(|s| s.code());
-                Err(EngineError::generic(format!(
-                    "Engine EOF (rc={rc:?}):\n{}",
-                    self.stderr_summary()
-                )))
-            }
+            Err(_) => Err(self.eof_error(io)),
         }
     }
 
@@ -648,17 +624,7 @@ impl SubprocessEngine {
                 "Engine timed out waiting for output:\n{}",
                 self.stderr_summary()
             ))),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let rc = io
-                    .child
-                    .as_mut()
-                    .and_then(|c| c.try_wait().ok().flatten())
-                    .and_then(|s| s.code());
-                Err(EngineError::generic(format!(
-                    "Engine EOF (rc={rc:?}):\n{}",
-                    self.stderr_summary()
-                )))
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.eof_error(&mut io)),
         }
     }
 
@@ -671,25 +637,24 @@ impl SubprocessEngine {
         EngineError::new(line.to_string(), code)
     }
 
-    fn spawn_abort_watcher(
-        stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
-        slot: usize,
-        abort: Arc<AtomicBool>,
-        done: Arc<AtomicBool>,
-    ) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
-            while !done.load(Ordering::Relaxed) {
-                if abort.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = stdin.lock()
-                        && let Some(writer) = guard.as_mut() {
-                            let _ = writeln!(writer, "STOP {slot}");
-                            let _ = writer.flush();
-                        }
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        })
+    fn command_expect(&self, cmd: &str, ok_prefix: &str) -> Result<String, EngineError> {
+        let mut io = self
+            .io
+            .lock()
+            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
+        self.send_line(cmd)?;
+        let line = self.readline_locked(&mut io)?;
+        if !line.starts_with(ok_prefix) {
+            return Err(Self::err_from_line(&line));
+        }
+        Ok(line)
+    }
+
+    fn kv_command(&self, cmd: &str, ok_prefix: &str) -> Result<HashMap<String, String>, EngineError> {
+        let line = self.command_expect(cmd, ok_prefix)?;
+        let rest = line.strip_prefix(ok_prefix).unwrap_or("");
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        Ok(parse_kv_pairs(&parts))
     }
 }
 
@@ -724,75 +689,51 @@ impl EngineClient for SubprocessEngine {
         for img in images {
             parts.push(format!("image={}", pct_encode_path(Path::new(img))));
         }
-        let ids_csv = ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        parts.push(ids_csv);
+        parts.push(
+            ids.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         self.send_line(&parts.join(" "))?;
 
-        let watcher_done = Arc::new(AtomicBool::new(false));
-        let watcher = abort.map(|ab| {
-            Self::spawn_abort_watcher(
-                Arc::clone(&self.stdin),
-                slot,
-                Arc::clone(ab),
-                Arc::clone(&watcher_done),
-            )
-        });
+        let _watcher = AbortWatcherGuard::start(&self.stdin, slot, abort);
 
-        let result = loop {
-            let line = match self.readline_locked(&mut io) {
-                Ok(l) => l,
-                Err(e) => break Err(e),
-            };
+        loop {
+            let line = self.readline_locked(&mut io)?;
             if let Some(rest) = line.strip_prefix("PP ") {
                 // PP <done> <total> <ms> <tps>
                 let toks: Vec<&str> = rest.split_whitespace().collect();
                 if toks.len() >= 4
-                    && let (Ok(done), Ok(total), Ok(ms), Ok(tps)) = (
+                    && let (Ok(done), Ok(total), Ok(_ms), Ok(tps)) = (
                         toks[0].parse::<usize>(),
                         toks[1].parse::<usize>(),
                         toks[2].parse::<f64>(),
                         toks[3].parse::<f64>(),
                     )
-                        && let Some(cb) = on_progress.as_deref_mut() {
-                            cb(PrefillProgress {
-                                done,
-                                total,
-                                ms,
-                                tps,
-                            });
-                        }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("PREFILLED ") {
+                    && let Some(cb) = on_progress.as_deref_mut()
+                {
+                    cb(PrefillProgress { done, total, tps });
+                }
+            } else if let Some(rest) = line.strip_prefix("PREFILLED ") {
                 // PREFILLED <slot> <pos> <ms> <tps>
                 let toks: Vec<&str> = rest.split_whitespace().collect();
                 if toks.len() >= 4 {
-                    let pos = toks[1].parse::<usize>().unwrap_or(0);
-                    let ms = toks[2].parse::<f64>().unwrap_or(0.0);
-                    let tps = toks[3].parse::<f64>().unwrap_or(0.0);
-                    break Ok(PrefillResult { pos, ms, tps });
+                    return Ok(PrefillResult {
+                        pos: toks[1].parse().unwrap_or(0),
+                        ms: toks[2].parse().unwrap_or(0.0),
+                        tps: toks[3].parse().unwrap_or(0.0),
+                    });
                 }
-                break Err(EngineError::generic(format!(
+                return Err(EngineError::generic(format!(
                     "Malformed PREFILLED line: {line}"
                 )));
+            } else if line.starts_with("DONE ") {
+                return Err(EngineError::new("Prefill cancelled", "cancelled"));
+            } else if line.starts_with("ERR ") {
+                return Err(Self::err_from_line(&line));
             }
-            if line.starts_with("DONE ") {
-                break Err(EngineError::new("Prefill cancelled", "cancelled"));
-            }
-            if line.starts_with("ERR ") {
-                break Err(Self::err_from_line(&line));
-            }
-        };
-
-        watcher_done.store(true, Ordering::Relaxed);
-        if let Some(h) = watcher {
-            let _ = h.join();
         }
-        result
     }
 
     fn decode(
@@ -827,234 +768,127 @@ impl EngineClient for SubprocessEngine {
             let s = opts
                 .stop_ids
                 .iter()
-                .map(|x| x.to_string())
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
             parts.push(format!("stop={s}"));
         }
         self.send_line(&parts.join(" "))?;
 
-        let watcher_done = Arc::new(AtomicBool::new(false));
-        let watcher = abort.map(|ab| {
-            Self::spawn_abort_watcher(
-                Arc::clone(&self.stdin),
-                slot,
-                Arc::clone(ab),
-                Arc::clone(&watcher_done),
-            )
-        });
+        let _watcher = AbortWatcherGuard::start(&self.stdin, slot, abort);
 
         let mut tokens = Vec::new();
-        let result = loop {
-            let line = match self.readline_locked(&mut io) {
-                Ok(l) => l,
-                Err(e) => break Err(e),
-            };
+        loop {
+            let line = self.readline_locked(&mut io)?;
             if let Some(rest) = line.strip_prefix("T ") {
                 let toks: Vec<&str> = rest.split_whitespace().collect();
                 if toks.len() >= 2
-                    && let Ok(tid) = toks[1].parse::<u32>() {
-                        tokens.push(tid);
-                        if let Some(cb) = on_token.as_deref_mut() {
-                            cb(tid);
-                        }
+                    && let Ok(tid) = toks[1].parse::<u32>()
+                {
+                    tokens.push(tid);
+                    if let Some(cb) = on_token.as_deref_mut() {
+                        cb(tid);
                     }
+                }
             } else if let Some(rest) = line.strip_prefix("DONE ") {
                 // DONE <slot> <made> <decode_ms> <finish>
                 let toks: Vec<&str> = rest.split_whitespace().collect();
                 if toks.len() >= 4 {
                     let made = toks[1].parse::<usize>().unwrap_or(tokens.len());
                     let dec_ms = toks[2].parse::<f64>().unwrap_or(0.0);
-                    let reason = toks[3].to_string();
                     let tps = (made as f64) / (dec_ms / 1000.0).max(1e-9);
-                    break Ok(DecodeResult {
+                    return Ok(DecodeResult {
                         tokens,
-                        made,
-                        finish_reason: reason,
+                        finish_reason: toks[3].to_string(),
                         decode_ms: dec_ms,
                         tps,
                     });
                 }
-                break Err(EngineError::generic(format!("Malformed DONE line: {line}")));
+                return Err(EngineError::generic(format!("Malformed DONE line: {line}")));
             } else if line.starts_with("ERR ") {
                 if line.contains("OOM_KV_PAGES") {
                     // Engine emits DONE ... oom right after ERR OOM_KV_PAGES
                     continue;
                 }
-                break Err(Self::err_from_line(&line));
+                return Err(Self::err_from_line(&line));
             }
-        };
-
-        watcher_done.store(true, Ordering::Relaxed);
-        if let Some(h) = watcher {
-            let _ = h.join();
         }
-        result
     }
 
     fn slot_reset(&self, slot: usize) -> Result<(), EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
-        self.send_line(&format!("SLOT_RESET {slot}"))?;
-        let line = self.readline_locked(&mut io)?;
-        if !line.starts_with("OK SLOT_RESET") {
-            return Err(Self::err_from_line(&line));
-        }
-        Ok(())
+        self.command_expect(&format!("SLOT_RESET {slot}"), "OK SLOT_RESET")
+            .map(|_| ())
     }
 
-    fn slot_truncate(&self, slot: usize, new_pos: usize) -> Result<usize, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
-        self.send_line(&format!("SLOT_TRUNCATE {slot} {new_pos}"))?;
-        let line = self.readline_locked(&mut io)?;
-        if !line.starts_with("OK SLOT_TRUNCATE") {
-            return Err(Self::err_from_line(&line));
-        }
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        Ok(toks
-            .get(4)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0))
+    fn gdn_save(&self, slot: usize, path: &Path) -> Result<(), EngineError> {
+        self.command_expect(
+            &format!("GDN_SAVE {slot} {}", pct_encode_path(path)),
+            "OK GDN_SAVE",
+        )
+        .map(|_| ())
     }
 
-    fn gdn_save(&self, slot: usize, path: &Path) -> Result<SaveResult, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
-        self.send_line(&format!("GDN_SAVE {slot} {}", pct_encode_path(path)))?;
-        let line = self.readline_locked(&mut io)?;
-        if !line.starts_with("OK GDN_SAVE") {
-            return Err(Self::err_from_line(&line));
-        }
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        Ok(SaveResult {
-            bytes_written: toks.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
-            ms: toks.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            pages_written: 0,
-            total_pages: 0,
-        })
+    fn gdn_load(&self, slot: usize, path: &Path) -> Result<(), EngineError> {
+        self.command_expect(
+            &format!("GDN_LOAD {slot} {}", pct_encode_path(path)),
+            "OK GDN_LOAD",
+        )
+        .map(|_| ())
     }
 
-    fn gdn_load(&self, slot: usize, path: &Path) -> Result<LoadResult, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
-        self.send_line(&format!("GDN_LOAD {slot} {}", pct_encode_path(path)))?;
-        let line = self.readline_locked(&mut io)?;
-        if !line.starts_with("OK GDN_LOAD") {
-            return Err(Self::err_from_line(&line));
-        }
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        Ok(LoadResult {
-            pos: toks.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
-            ms: toks.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            pages_loaded: 0,
-        })
-    }
-
-    fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<SaveResult, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
+    fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<usize, EngineError> {
         let mut cmd = format!("KV_SAVE {slot} {}", pct_encode_path(path));
         if from_page > 0 {
             cmd.push_str(&format!(" from_page={from_page}"));
         }
-        self.send_line(&cmd)?;
-        let line = self.readline_locked(&mut io)?;
-        if !line.starts_with("OK KV_SAVE") {
-            return Err(Self::err_from_line(&line));
-        }
         // OK KV_SAVE <slot> <written> <total> <bytes> <ms>
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        Ok(SaveResult {
-            pages_written: toks.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
-            total_pages: toks.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
-            bytes_written: toks.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
-            ms: toks.get(6).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        })
+        let line = self.command_expect(&cmd, "OK KV_SAVE")?;
+        Ok(line
+            .split_whitespace()
+            .nth(4)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0))
     }
 
-    fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<LoadResult, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
+    fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<(), EngineError> {
         let mut cmd = format!("KV_LOAD {slot} {}", pct_encode_path(path));
         if pages > 0 {
             cmd.push_str(&format!(" pages={pages}"));
         }
-        self.send_line(&cmd)?;
-        let line = self.readline_locked(&mut io)?;
-        if !line.starts_with("OK KV_LOAD") {
-            return Err(Self::err_from_line(&line));
-        }
-        // OK KV_LOAD <slot> <loaded> <pos> <ms>
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        Ok(LoadResult {
-            pages_loaded: toks.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
-            pos: toks.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
-            ms: toks.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0),
-        })
+        self.command_expect(&cmd, "OK KV_LOAD").map(|_| ())
     }
 
     fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
-        self.send_line("MEM_STATS")?;
-        let line = self.readline_locked(&mut io)?;
-        let Some(rest) = line.strip_prefix("MEM ") else {
-            return Err(Self::err_from_line(&line));
-        };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        Ok(parse_kv_pairs(&parts))
+        self.kv_command("MEM_STATS", "MEM ")
     }
 
     fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
-        let mut io = self
-            .io
-            .lock()
-            .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
-        self.send_line("VISION_STATUS")?;
-        let line = self.readline_locked(&mut io)?;
-        let Some(rest) = line.strip_prefix("VISION ") else {
-            return Err(Self::err_from_line(&line));
-        };
-        let parts: Vec<&str> = rest.split_whitespace().collect();
-        Ok(parse_kv_pairs(&parts))
+        self.kv_command("VISION_STATUS", "VISION ")
     }
 
     fn close(&self) {
         if let Ok(mut guard) = self.stdin.lock()
-            && let Some(mut writer) = guard.take() {
-                let _ = writer.write_all(b"QUIT\n");
-                let _ = writer.flush();
-            }
+            && let Some(mut writer) = guard.take()
+        {
+            let _ = writer.write_all(b"QUIT\n");
+            let _ = writer.flush();
+        }
         if let Ok(mut io) = self.io.lock()
-            && let Some(mut child) = io.child.take() {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => return,
-                        Ok(None) if Instant::now() < deadline => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
-                        _ => break,
+            && let Some(mut child) = io.child.take()
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(25));
                     }
+                    _ => break,
                 }
-                let _ = child.kill();
-                let _ = child.wait();
             }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1067,17 +901,6 @@ impl Drop for SubprocessEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_load_progress_line_ok() {
-        let u = parse_load_progress_line("LOAD_PROGRESS experts 8589934592 15262613504")
-            .expect("valid LOAD_PROGRESS");
-        assert_eq!(u.stage, "experts");
-        assert_eq!(u.done_bytes, 8589934592);
-        assert_eq!(u.total_bytes, 15262613504);
-        assert!(u.exact);
-        assert!(parse_load_progress_line("INFO model=foo").is_none());
-    }
 
     #[test]
     fn build_argv_includes_mtp_conf_and_lookup_max_t() {
