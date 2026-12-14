@@ -42,7 +42,7 @@ pub fn tool_definition() -> Value {
     })
 }
 
-fn find_shell() -> &'static str {
+pub(crate) fn find_shell() -> &'static str {
     if Path::new("/bin/bash").is_file() {
         "/bin/bash"
     } else {
@@ -50,79 +50,57 @@ fn find_shell() -> &'static str {
     }
 }
 
-fn save_temp_output(raw: &[u8]) -> Result<String, String> {
-    let hex = Uuid::new_v4().simple().to_string();
-    let path = std::env::temp_dir().join(format!("pi-bash-{}.log", &hex[..16]));
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    f.write_all(raw).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().into_owned())
+pub(crate) struct ValidatedBashArgs {
+    pub command: String,
+    pub timeout_secs: Option<f64>,
 }
 
-fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
-}
-
-pub async fn execute(
+pub(crate) fn validate_bash_args(
     args: &Value,
     cwd: &Path,
-    session_env: &SessionToolEnv,
-    abort: Option<&Arc<AtomicBool>>,
-) -> ToolExecResult {
+) -> Result<ValidatedBashArgs, ToolExecResult> {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return ToolExecResult::err("Validation failed for tool \"bash\":\n  - command: must be string");
+        return Err(ToolExecResult::err(
+            "Validation failed for tool \"bash\":\n  - command: must be string",
+        ));
     };
 
     let timeout_secs: Option<f64> = match args.get("timeout") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_f64() {
             Some(t) if !t.is_finite() || t <= 0.0 => {
-                return ToolExecResult::err(
+                return Err(ToolExecResult::err(
                     "Invalid timeout: must be a finite number of seconds",
-                );
+                ));
             }
             Some(t) if t > MAX_TIMEOUT_SECS => {
-                return ToolExecResult::err(
+                return Err(ToolExecResult::err(
                     "Invalid timeout: maximum is 2147483.647 seconds",
-                );
+                ));
             }
             Some(t) => Some(t),
             None => {
-                return ToolExecResult::err(
+                return Err(ToolExecResult::err(
                     "Invalid timeout: must be a finite number of seconds",
-                );
+                ));
             }
         },
     };
 
     if !cwd.is_dir() {
-        return ToolExecResult::err(format!(
+        return Err(ToolExecResult::err(format!(
             "Working directory does not exist: {}\nCannot execute bash commands.",
             cwd.display()
-        ));
+        )));
     }
 
-    let shell = find_shell();
-    let mut cmd = Command::new(shell);
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    Ok(ValidatedBashArgs {
+        command: command.to_string(),
+        timeout_secs,
+    })
+}
 
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-
+pub(crate) fn configure_bash_env(cmd: &mut Command, session_env: &SessionToolEnv) {
     // Prepend ~/.pi/agent/bin to PATH if present.
     if let Ok(home) = std::env::var("HOME") {
         let pi_bin = format!("{home}/.pi/agent/bin");
@@ -151,10 +129,65 @@ pub async fn execute(
         .env("PI_PROVIDER", &session_env.provider)
         .env("PI_MODEL", &session_env.model)
         .env("PI_REASONING_LEVEL", &session_env.reasoning_level);
+}
+
+pub(crate) struct CapturedCommand {
+    pub result: ToolExecResult,
+    pub raw_output: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub aborted: bool,
+    pub timed_out: bool,
+    pub spawn_error: Option<String>,
+}
+
+fn save_temp_output(raw: &[u8]) -> Result<String, String> {
+    let hex = Uuid::new_v4().simple().to_string();
+    let path = std::env::temp_dir().join(format!("pi-bash-{}.log", &hex[..16]));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(raw).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
+pub(crate) async fn run_command_captured(
+    mut cmd: Command,
+    timeout_secs: Option<f64>,
+    abort: Option<&Arc<AtomicBool>>,
+    spawn_label: &str,
+) -> CapturedCommand {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return ToolExecResult::err(format!("Failed to spawn bash: {e}")),
+        Err(e) => {
+            let err_str = e.to_string();
+            return CapturedCommand {
+                result: ToolExecResult::err(format!("Failed to spawn {spawn_label}: {err_str}")),
+                raw_output: Vec::new(),
+                exit_code: None,
+                aborted: false,
+                timed_out: false,
+                spawn_error: Some(err_str),
+            };
+        }
     };
 
     let pid = child.id();
@@ -195,23 +228,25 @@ pub async fn execute(
 
     loop {
         if let Some(ab) = abort
-            && ab.load(Ordering::Relaxed) {
-                aborted = true;
-                if let Some(p) = pid {
-                    kill_process_group(p);
-                }
-                let _ = child.kill().await;
-                break;
+            && ab.load(Ordering::Relaxed)
+        {
+            aborted = true;
+            if let Some(p) = pid {
+                kill_process_group(p);
             }
+            let _ = child.kill().await;
+            break;
+        }
         if let Some(dl) = deadline
-            && Instant::now() >= dl {
-                timed_out = true;
-                if let Some(p) = pid {
-                    kill_process_group(p);
-                }
-                let _ = child.kill().await;
-                break;
+            && Instant::now() >= dl
+        {
+            timed_out = true;
+            if let Some(p) = pid {
+                kill_process_group(p);
             }
+            let _ = child.kill().await;
+            break;
+        }
         match child.try_wait() {
             Ok(Some(st)) => {
                 exit_status = Some(st);
@@ -255,7 +290,10 @@ pub async fn execute(
                 format_size(last_line_bytes)
             )
         } else if trunc.truncated_by == TruncatedBy::Lines {
-            format!("[Showing lines {start_line}-{end_line} of {}. {full_output}]", trunc.total_lines)
+            format!(
+                "[Showing lines {start_line}-{end_line} of {}. {full_output}]",
+                trunc.total_lines
+            )
         } else {
             format!(
                 "[Showing lines {start_line}-{end_line} of {} (50.0KB limit). {full_output}]",
@@ -272,7 +310,14 @@ pub async fn execute(
         } else {
             format!("{output_text}\n\n")
         };
-        return ToolExecResult::err(format!("{prefix}Command aborted"));
+        return CapturedCommand {
+            result: ToolExecResult::err(format!("{prefix}Command aborted")),
+            raw_output: raw,
+            exit_code: None,
+            aborted: true,
+            timed_out: false,
+            spawn_error: None,
+        };
     }
 
     if timed_out {
@@ -282,13 +327,27 @@ pub async fn execute(
         } else {
             format!("{output_text}\n\n")
         };
-        return ToolExecResult::err(format!("{prefix}Command timed out after {t} seconds"));
+        return CapturedCommand {
+            result: ToolExecResult::err(format!("{prefix}Command timed out after {t} seconds")),
+            raw_output: raw,
+            exit_code: None,
+            aborted: false,
+            timed_out: true,
+            spawn_error: None,
+        };
     }
 
     let Some(status) = exit_status else {
-        return ToolExecResult::err(format!(
-            "{output_text}\n\nCommand terminated without an exit code"
-        ));
+        return CapturedCommand {
+            result: ToolExecResult::err(format!(
+                "{output_text}\n\nCommand terminated without an exit code"
+            )),
+            raw_output: raw,
+            exit_code: None,
+            aborted: false,
+            timed_out: false,
+            spawn_error: None,
+        };
     };
 
     let code = status
@@ -296,11 +355,41 @@ pub async fn execute(
         .or_else(|| status.signal().map(|sig| 128 + sig))
         .unwrap_or(1);
 
-    if code == 0 {
+    let result = if code == 0 {
         ToolExecResult::ok_text(output_text)
     } else {
         ToolExecResult::err(format!("{output_text}\n\nCommand exited with code {code}"))
+    };
+
+    CapturedCommand {
+        result,
+        raw_output: raw,
+        exit_code: Some(code),
+        aborted: false,
+        timed_out: false,
+        spawn_error: None,
     }
+}
+
+pub async fn execute(
+    args: &Value,
+    cwd: &Path,
+    session_env: &SessionToolEnv,
+    abort: Option<&Arc<AtomicBool>>,
+) -> ToolExecResult {
+    let validated = match validate_bash_args(args, cwd) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+
+    let shell = find_shell();
+    let mut cmd = Command::new(shell);
+    cmd.arg("-c").arg(&validated.command).current_dir(cwd);
+    configure_bash_env(&mut cmd, session_env);
+
+    run_command_captured(cmd, validated.timeout_secs, abort, "bash")
+        .await
+        .result
 }
 
 /// User `!cmd` / `!!cmd` helper matching PI_SPEC Section 6.2 (strips ANSI + CR, supports abort).

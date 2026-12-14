@@ -4,6 +4,7 @@
   pkg-config,
   sqlite,
   openssl,
+  bubblewrap,
   makeBinaryWrapper,
   qwen4-engine ? null,
   enableTests ? true,
@@ -40,11 +41,13 @@ rustPlatform.buildRustPackage {
 
   doCheck = enableTests;
 
-  postInstall = lib.optionalString (qwen4-engine != null) ''
+  postInstall = ''
     mkdir -p "$out/libexec"
     mv "$out/bin/chardx" "$out/libexec/chardx"
     makeBinaryWrapper "$out/libexec/chardx" "$out/bin/chardx" \
-      --prefix PATH : "${lib.makeBinPath [ qwen4-engine ]}"
+      --prefix PATH : "${
+        lib.makeBinPath ([ bubblewrap ] ++ lib.optional (qwen4-engine != null) qwen4-engine)
+      }"
   '';
 
   meta = {

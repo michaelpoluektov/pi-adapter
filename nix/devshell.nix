@@ -7,6 +7,7 @@
   pkg-config,
   sqlite,
   openssl,
+  bubblewrap,
   nixfmt,
 }:
 
@@ -20,6 +21,7 @@ mkShell {
     pkg-config
     sqlite
     openssl
+    bubblewrap
     nixfmt
   ];
   CARGO_BUILD_JOBS = "2";

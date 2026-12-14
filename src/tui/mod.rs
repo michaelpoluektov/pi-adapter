@@ -30,9 +30,9 @@ use crate::config::ChatArgs;
 use crate::manager::{EngineStatusPayload, LoadProgressSnapshot};
 use crate::prompt::{SystemPromptOptions, build_system_prompt};
 use crate::tools::bash::run_user_bang_command;
-use crate::tools::gate::{ApprovalPrompt, GateDecision, check_tool_gate, denied_reason};
+use crate::tools::gate::{ApprovalPrompt, execute_tool_with_gate};
 use crate::tools::{
-    SessionToolEnv, execute_tool, is_known_tool, prepare_tool_arguments, tool_definitions_for,
+    SessionToolEnv, is_known_tool, prepare_tool_arguments, tool_definitions_for,
 };
 use crate::tui::session::{NoticeLevel, SessionEntry, SessionState, clamp_thinking_level};
 use crate::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
@@ -102,6 +102,31 @@ fn parse_selected_tools(spec: &str) -> Vec<String> {
 
 fn lease_enabled() -> bool {
     std::env::var("QWEN4_LEASE_ENABLED").as_deref() != Ok("0")
+}
+
+fn validate_tool_call(tc: &ClientToolCall, hit_length: bool) -> Result<Value, String> {
+    if hit_length {
+        return Err(format!(
+            "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+            tc.name
+        ));
+    }
+    if !is_known_tool(&tc.name) {
+        return Err(format!("Tool {} not found", tc.name));
+    }
+    let raw_args: Value = serde_json::from_str(&tc.arguments)
+        .map_err(|e| format!("Invalid arguments for tool \"{}\": {e}", tc.name))?;
+    Ok(prepare_tool_arguments(&tc.name, &raw_args))
+}
+
+fn tool_error_entry(call_id: String, tool_name: String, msg: String) -> SessionEntry {
+    SessionEntry::ToolResult {
+        call_id,
+        tool_name,
+        output_value: Value::String(msg.clone()),
+        display_text: msg,
+        is_error: true,
+    }
 }
 
 /// Headless one-shot print mode (`chardx -p "..."`).
@@ -218,68 +243,33 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
             };
 
             for tc in tool_calls {
-                if hit_length {
-                    let msg = format!(
-                        "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                        tc.name
-                    );
-                    session.entries.push(SessionEntry::ToolResult {
-                        call_id: tc.call_id,
-                        tool_name: tc.name,
-                        output_value: Value::String(msg.clone()),
-                        display_text: msg,
-                        is_error: true,
-                    });
-                    continue;
-                }
-                if !is_known_tool(&tc.name) {
-                    let msg = format!("Tool {} not found", tc.name);
-                    session.entries.push(SessionEntry::ToolResult {
-                        call_id: tc.call_id,
-                        tool_name: tc.name,
-                        output_value: Value::String(msg.clone()),
-                        display_text: msg,
-                        is_error: true,
-                    });
-                    continue;
-                }
-                let raw_args: Value = match serde_json::from_str(&tc.arguments) {
+                let parsed_args = match validate_tool_call(&tc, hit_length) {
                     Ok(v) => v,
-                    Err(e) => {
-                        let msg = format!("Invalid arguments for tool \"{}\": {e}", tc.name);
-                        session.entries.push(SessionEntry::ToolResult {
-                            call_id: tc.call_id,
-                            tool_name: tc.name,
-                            output_value: Value::String(msg.clone()),
-                            display_text: msg,
-                            is_error: true,
-                        });
+                    Err(msg) => {
+                        session
+                            .entries
+                            .push(tool_error_entry(tc.call_id, tc.name, msg));
                         continue;
                     }
                 };
-                let parsed_args = prepare_tool_arguments(&tc.name, &raw_args);
-                match check_tool_gate(&tc.name, &parsed_args, args.allow_unconfirmed_writes, false) {
-                    GateDecision::Allow => {
-                        let res = execute_tool(&tc.name, &parsed_args, &cwd, &env, None).await;
-                        session.entries.push(SessionEntry::ToolResult {
-                            call_id: tc.call_id,
-                            tool_name: tc.name,
-                            output_value: res.to_responses_output_value(),
-                            display_text: res.as_text(),
-                            is_error: res.is_error,
-                        });
-                    }
-                    GateDecision::Block(reason) => {
-                        session.entries.push(SessionEntry::ToolResult {
-                            call_id: tc.call_id,
-                            tool_name: tc.name,
-                            output_value: Value::String(reason.clone()),
-                            display_text: reason,
-                            is_error: true,
-                        });
-                    }
-                    GateDecision::RequireApproval(_) => unreachable!(),
-                }
+                let res = execute_tool_with_gate(
+                    &tc.name,
+                    &parsed_args,
+                    &cwd,
+                    &env,
+                    args.allow_unconfirmed_writes,
+                    false,
+                    None,
+                    |_| async { false },
+                )
+                .await;
+                session.entries.push(SessionEntry::ToolResult {
+                    call_id: tc.call_id,
+                    tool_name: tc.name,
+                    output_value: res.to_responses_output_value(),
+                    display_text: res.as_text(),
+                    is_error: res.is_error,
+                });
             }
         }
         Ok(())
@@ -497,51 +487,17 @@ impl TuiRuntime {
         };
         self.pending_tools_queue.remove(0);
 
-        if self.cur_stop_reason == "max_output_tokens" {
-            let msg = format!(
-                "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                tc.name
-            );
-            self.session.entries.push(SessionEntry::ToolResult {
-                call_id: tc.call_id,
-                tool_name: tc.name,
-                output_value: Value::String(msg.clone()),
-                display_text: msg,
-                is_error: true,
-            });
-            self.kick_next_tool();
-            return;
-        }
-
-        if !is_known_tool(&tc.name) {
-            let msg = format!("Tool {} not found", tc.name);
-            self.session.entries.push(SessionEntry::ToolResult {
-                call_id: tc.call_id,
-                tool_name: tc.name,
-                output_value: Value::String(msg.clone()),
-                display_text: msg,
-                is_error: true,
-            });
-            self.kick_next_tool();
-            return;
-        }
-
-        let raw_args: Value = match serde_json::from_str(&tc.arguments) {
+        let parsed_args = match validate_tool_call(&tc, self.cur_stop_reason == "max_output_tokens")
+        {
             Ok(v) => v,
-            Err(e) => {
-                let msg = format!("Invalid arguments for tool \"{}\": {e}", tc.name);
-                self.session.entries.push(SessionEntry::ToolResult {
-                    call_id: tc.call_id,
-                    tool_name: tc.name,
-                    output_value: Value::String(msg.clone()),
-                    display_text: msg,
-                    is_error: true,
-                });
+            Err(msg) => {
+                self.session
+                    .entries
+                    .push(tool_error_entry(tc.call_id, tc.name, msg));
                 self.kick_next_tool();
                 return;
             }
         };
-        let parsed_args = prepare_tool_arguments(&tc.name, &raw_args);
 
         self.tool_running = true;
         self.streaming.active = true;
@@ -560,47 +516,35 @@ impl TuiRuntime {
         };
 
         tokio::spawn(async move {
-            let gate = check_tool_gate(&tc.name, &parsed_args, allow_unconfirmed, true);
-            let approved = match gate {
-                GateDecision::Allow => Ok(()),
-                GateDecision::Block(reason) => Err(reason),
-                GateDecision::RequireApproval(prompt) => {
+            let tx_approve = tx.clone();
+            let res = execute_tool_with_gate(
+                &tc.name,
+                &parsed_args,
+                &cwd,
+                &env,
+                allow_unconfirmed,
+                true,
+                Some(&abort),
+                move |prompt| async move {
                     let (rtx, rrx) = oneshot::channel();
-                    if tx
+                    if tx_approve
                         .send(AppEvent::ApprovalRequested { prompt, reply: rtx })
                         .is_err()
                     {
-                        Err(denied_reason(&tc.name))
-                    } else {
-                        match rrx.await {
-                            Ok(true) => Ok(()),
-                            _ => Err(denied_reason(&tc.name)),
-                        }
+                        return false;
                     }
-                }
-            };
+                    rrx.await.unwrap_or(false)
+                },
+            )
+            .await;
 
-            match approved {
-                Ok(()) => {
-                    let res = execute_tool(&tc.name, &parsed_args, &cwd, &env, Some(&abort)).await;
-                    let _ = tx.send(AppEvent::ToolFinished {
-                        call_id: tc.call_id,
-                        tool_name: tc.name,
-                        output_value: res.to_responses_output_value(),
-                        display_text: res.as_text(),
-                        is_error: res.is_error,
-                    });
-                }
-                Err(reason) => {
-                    let _ = tx.send(AppEvent::ToolFinished {
-                        call_id: tc.call_id,
-                        tool_name: tc.name,
-                        output_value: Value::String(reason.clone()),
-                        display_text: reason,
-                        is_error: true,
-                    });
-                }
-            }
+            let _ = tx.send(AppEvent::ToolFinished {
+                call_id: tc.call_id,
+                tool_name: tc.name,
+                output_value: res.to_responses_output_value(),
+                display_text: res.as_text(),
+                is_error: res.is_error,
+            });
         });
     }
 
