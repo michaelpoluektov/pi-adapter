@@ -1,38 +1,28 @@
-# pi-adapter
+# chardx
 
-Stateful OpenAI Responses API (`/v1/responses`) harness and `pi` (`pi-coding-agent`) adapter for [radeon-slop-engine](https://github.com/michaelpoluektov/radeon-slop-engine).
+100% native Rust stateful OpenAI Responses API (`/v1/responses`) daemon and interactive coding-agent TUI for [radeon-slop-engine](https://github.com/michaelpoluektov/radeon-slop-engine) (`qwen4-engine`), replacing both Python `qwen4-harness` and Node `pi-coding-agent` (`pi-qwen4`) with zero Python or Node runtime dependencies.
 
 ## Architecture
 
-- **`qwen4-harness`:** Local HTTP/1.1 + SSE daemon exposing stateful `POST /v1/responses`, `GET`/`HEAD`/`DELETE /v1/responses/{id}`, `GET /v1/models`, `GET /health`, and session-leased engine residency (`GET /v1/engine/status`, `POST /v1/engine/leases`, `DELETE /v1/engine/leases/{client_id}`, `POST /v1/engine/unload`) — no `/v1/chat/completions`.
-  - Starts lazily at ~40 MiB RAM and spawns `qwen4-engine --serve` only when an active `pi` session holds a lease (or a direct request arrives). Performs a `/proc/meminfo` pre-flight check before loading (returning HTTP `507 insufficient_memory` if headroom is too low) and flushes dirty KV/GDN state before stopping `qwen4-engine` after the last lease closes.
-  - Encodes Qwen4-35B-A3B prompts and delta turns directly with `allow_special=false` anti-injection on data text, and streams `<think>...</think>` reasoning deltas, assistant text deltas, and `<tool_call><function=...><parameter=...>` tool calls as Responses API SSE events.
-  - Manages on-disk state via `index.sqlite` (response DAG), one append-only `branches/<branch_id>.kv` file per linear branch (`KV_SAVE from_page=prev_pos//64`), and `gdn/<response_id>.gdn` snapshots persisted at user-turn boundaries, slot evictions, and periodic intervals during long tool loops, bounded by an LRU disk quota (`--cache-max-gib`).
-- **`pi_extension/qwen4-stateful.ts` (`pi-qwen4`):** Extension for `pi-coding-agent` that registers the local `qwen4` provider (`api: "openai-responses"`), eagerly acquires a refcounted lease on `session_start` (with an interactive Retry / Load anyway / Cancel popup on low RAM, `/load` and `/unload` slash commands, and clean release on `session_shutdown` / `model_select`), and hooks `before_provider_request` to send `store: true`, `previous_response_id`, and only the delta input items after the last `qwen4` assistant turn on the active session branch. Probes `HEAD /v1/responses/{id}` so evicted checkpoints fall back automatically to full-input rebuild.
-- **`pi_extension/confirm-writes.ts`:** Interactive `tool_call` approval gate enabled by default in `pi-qwen4` and `programs.pi-qwen4`: read-only tools (`read`, `grep`, `find`, `ls`) run freely, while `write`, `edit`, `bash`, and any non-read-only tool require confirmation via `ctx.ui.confirm` (failing closed without a UI).
+- **`chardx daemon` (`chardx serve` / compat alias `qwen4-harness`):**
+  - Native Axum HTTP/1.1 + SSE daemon exposing stateful `POST /v1/responses`, `GET`/`HEAD`/`DELETE /v1/responses/{id}`, `GET /v1/models`, `GET /health`, and session-leased engine residency (`GET /v1/engine/status`, `GET /v1/engine/progress` SSE, `POST /v1/engine/leases`, `DELETE /v1/engine/leases/{client_id}`, `POST /v1/engine/unload`).
+  - Starts lazily and spawns `qwen4-engine --serve` only while a session holds a lease (or a direct request arrives). Performs a `/proc/meminfo` pre-flight check before loading (returning HTTP `507 insufficient_memory` with exact shortfall details), parses `LOAD_PROGRESS <stage> <done_bytes> <total_bytes>` during weight loading (gracefully falling back to stage hints + elapsed display on older engines), and flushes dirty KV/GDN state before unloading after the last lease closes.
+  - Uses native Rust HuggingFace `tokenizers` (`fancy-regex`, zero C `onig`) with strict `allow_special=false` anti-injection on untrusted data text, Qwen4 prompt/delta framing, and token-ID-aware `<think>`/`<tool_call>` streaming parser.
+  - Streams live prefill/decode TPS and exact context usage (`used_tokens`, `max_ctx`, `cached_tokens`, `prefill_tps`, `decode_tps`, `live_tps`) via `chardx.metrics` SSE events, `response.metadata`, and `/v1/engine/status`.
+  - Manages on-disk checkpoints via SQLite (`index.sqlite`, linked against system `libsqlite3`), append-only `branches/<branch_id>.kv`, and `gdn/<response_id>.gdn` snapshots bounded by an LRU disk quota (`--cache-max-gib`).
+- **`chardx` (`chardx chat` / compat alias `pi-qwen4`):**
+  - Native `ratatui` + `crossterm` coding-agent TUI matching the `pi` 1.8.0 model-visible interface (see [docs/PI_SPEC.md](docs/PI_SPEC.md)): exact system prompt (`AGENTS.md`/`CLAUDE.md` discovery, `<tools>`, `<rules>`, `<cwd>`), native Rust implementations of `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, stateful `previous_response_id` delta turns with 250 ms `HEAD` resumability probe, and interactive write-approval gate (`read`/`grep`/`find`/`ls` auto-approved; `write`/`edit`/`bash`/others require approval; fail-closed headless).
+  - Live UI indicators:
+    1. **Model weight-loading progress bar** (byte-accurate progress, stage, GiB/s, elapsed via `/v1/engine/progress` SSE).
+    2. **Live model TPS indicator** (prefill tok/s + smooth rolling-window decode tok/s + average).
+    3. **Context-used gauge** (`ctx: used / max (pct%)` color-coded green/yellow/red).
+  - Interactive HTTP 507 low-RAM modal (`Retry` / `Load anyway (ignore RAM check)` / `Cancel`), `/load`, `/unload`, `/compact`, `/thinking`, `/new`, `/session`, `/tools`, `/quit`, and `!<cmd>`/`!!<cmd>` shell execution.
+- **`chardx download-weights` (compat alias `qwen4-download-weights`):**
+  - Native Rust resumable weight downloader and SHA-256 verifier.
 
 ## NixOS Wiring
 
-Add both remotes to `nixos-config/flake.nix`:
-
-```nix
-inputs = {
-  nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-
-  radeon-slop-engine = {
-    url = "github:michaelpoluektov/radeon-slop-engine";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
-
-  pi-adapter = {
-    url = "github:michaelpoluektov/pi-adapter";
-    inputs.nixpkgs.follows = "nixpkgs";
-    inputs.radeon-slop-engine.follows = "radeon-slop-engine";
-  };
-};
-```
-
-Import `inputs.pi-adapter.nixosModules.default` in your host configuration (and optionally `inputs.pi-adapter.homeManagerModules.default` in Home Manager):
+Backward-compatible with `services.qwen4-harness` (`nixosModules.default`) and `programs.pi-qwen4` (`homeManagerModules.default`), packaged via `rustPlatform.buildRustPackage` with zero Python or Node dependencies:
 
 ```nix
 services.qwen4-harness = {
@@ -52,35 +42,27 @@ services.qwen4-harness = {
   spec = 2;
   lookup = 4;
   cacheMaxGib = 16;
-
-  memoryLow = "16G";
-  memoryHigh = "19G";
-  memoryMax = "20G";
-  limitMemlock = "20G";
 };
 ```
 
-Run `qwen4-download-weights` once (no `sudo` required) to fetch and SHA-256 verify the checkpoints into `~/.local/share/qwen4` (the systemd unit stays dormant via `ConditionPathExists` until the files exist):
+## Local Build & Tests
 
 ```bash
-qwen4-download-weights
-sudo systemctl start qwen4-harness
-```
+# Run unit and integration tests (bounded compile parallelism)
+CARGO_BUILD_JOBS=2 cargo test
 
-Then run `pi-qwen4` directly (or `pi` if `programs.pi-qwen4.enable = true` is set in Home Manager).
+# Build release binary
+CARGO_BUILD_JOBS=2 cargo build --release
 
-## Local Usage & Tests
-
-```bash
-# Run unit tests
-python3 -m unittest discover -s tests -p "test_*.py" -v
-
-# Run daemon directly
-qwen4-harness \
+# Run daemon
+./target/release/chardx daemon \
   --engine /path/to/qwen4-engine \
   --model /var/lib/qwen4/Qwen4-35B-A3B-Compact-v3.strata \
   --tokenizer /var/lib/qwen4/tokenizer.json \
   --ple-gguf /var/lib/qwen4/Qwen4-35B-A3B-PLE-Q4.gguf \
   --mtp /var/lib/qwen4/Qwen4-35B-A3B-MTP.strata \
   --vision /var/lib/qwen4/Qwen4-35B-A3B-Vision.strata
+
+# Launch interactive coding-agent TUI
+./target/release/chardx
 ```

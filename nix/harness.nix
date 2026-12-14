@@ -1,50 +1,28 @@
 {
-  lib,
-  python3Packages,
-  qwen4-engine ? null,
-  enableTests ? true,
+  stdenvNoCC,
+  makeBinaryWrapper,
+  chardx,
 }:
 
-let
-  fs = lib.fileset;
-  src = fs.toSource {
-    root = ./..;
-    fileset = fs.unions [
-      ../pyproject.toml
-      ../qwen4_harness
-      ../tests
-    ];
-  };
-in
-python3Packages.buildPythonApplication {
+stdenvNoCC.mkDerivation {
   pname = "qwen4-harness";
-  version = "0.1.0";
-  pyproject = true;
-  inherit src;
+  version = chardx.version;
+  dontUnpack = true;
+  dontBuild = true;
 
-  build-system = [ python3Packages.setuptools ];
+  nativeBuildInputs = [ makeBinaryWrapper ];
 
-  dependencies = [
-    python3Packages.tokenizers
-  ];
-
-  makeWrapperArgs = lib.optionals (qwen4-engine != null) [
-    "--prefix"
-    "PATH"
-    ":"
-    (lib.makeBinPath [ qwen4-engine ])
-  ];
-
-  doCheck = enableTests;
-
-  checkPhase = ''
-    runHook preCheck
-    python3 -m unittest discover -s tests -p "test_*.py" -v
-    runHook postCheck
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out/bin"
+    makeBinaryWrapper "${chardx}/bin/chardx" "$out/bin/qwen4-harness" \
+      --argv0 "chardx" \
+      --add-flags "daemon"
+    runHook postInstall
   '';
 
   meta = {
-    description = "Stateful OpenAI Responses API harness for radeon-slop-engine";
+    description = "Stateful OpenAI Responses API daemon for radeon-slop-engine (native Rust chardx)";
     mainProgram = "qwen4-harness";
     platforms = [ "x86_64-linux" ];
   };

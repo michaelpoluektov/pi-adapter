@@ -9,6 +9,8 @@ self:
 let
   cfg = config.services.qwen4-harness;
   system = pkgs.stdenv.hostPlatform.system;
+  defaultChardxPkg =
+    self.packages.${system}.chardx or (throw "services.qwen4-harness: unsupported system ${system}");
   defaultHarnessPkg =
     self.packages.${system}.qwen4-harness
       or (throw "services.qwen4-harness: unsupported system ${system}");
@@ -401,6 +403,7 @@ in
     ];
 
     environment.systemPackages = [
+      defaultChardxPkg
       cfg.package
       cfg.enginePackage
       defaultDownloadPkg

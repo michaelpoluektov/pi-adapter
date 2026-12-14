@@ -1,0 +1,269 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty() {
+            return PathBuf::from(xdg).join("qwen4-harness");
+        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty() {
+            return PathBuf::from(home).join(".cache/qwen4-harness");
+        }
+    PathBuf::from("/tmp/qwen4-harness")
+}
+
+pub fn default_weights_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty() {
+            return PathBuf::from(xdg).join("qwen4");
+        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty() {
+            return PathBuf::from(home).join(".local/share/qwen4");
+        }
+    PathBuf::from("/var/lib/qwen4")
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "chardx",
+    version,
+    about = "Native Rust coding-agent TUI and stateful Responses API daemon for qwen4-engine"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+
+    #[command(flatten)]
+    pub chat: ChatArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Launch interactive coding-agent TUI (default)
+    Chat(ChatArgs),
+    /// Run the local stateful OpenAI Responses API daemon (`qwen4-harness` compatible)
+    #[command(alias = "serve")]
+    Daemon(Box<DaemonArgs>),
+    /// Download and SHA-256 verify Qwen4 Strata weights and tokenizer
+    #[command(name = "download-weights")]
+    DownloadWeights(DownloadArgs),
+}
+
+/// Standalone `qwen4-harness` argv[0] compatibility CLI (parses daemon args directly).
+#[derive(Debug, Parser)]
+#[command(
+    name = "qwen4-harness",
+    version,
+    about = "Stateful OpenAI Responses API daemon for radeon-slop-engine (qwen4-engine)"
+)]
+pub struct CompatDaemonCli {
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ChatArgs {
+    /// Base URL of the local chardx / qwen4-harness daemon
+    #[arg(
+        long,
+        env = "QWEN4_HARNESS_URL",
+        default_value = "http://127.0.0.1:8787/v1"
+    )]
+    pub url: String,
+
+    /// Model ID to use
+    #[arg(
+        long,
+        env = "QWEN4_MODEL_ID",
+        default_value = "qwen4-35b-a3b-compact"
+    )]
+    pub model: String,
+
+    /// Context window size in tokens
+    #[arg(long, env = "QWEN4_CONTEXT_WINDOW", default_value_t = 32768)]
+    pub context_window: usize,
+
+    /// Max output tokens per turn
+    #[arg(long, env = "QWEN4_MAX_TOKENS", default_value_t = 8192)]
+    pub max_tokens: usize,
+
+    /// Reasoning effort level (off, low, medium, high, xhigh)
+    #[arg(long, default_value = "medium")]
+    pub thinking: String,
+
+    /// Comma-separated active built-in tools (default: read,bash,edit,write; also grep,find,ls)
+    #[arg(long, default_value = "read,bash,edit,write")]
+    pub tools: String,
+
+    /// Disable interactive confirmation prompts for write/edit/bash
+    #[arg(long, env = "QWEN4_ALLOW_UNCONFIRMED_WRITES", default_value_t = false)]
+    pub allow_unconfirmed_writes: bool,
+
+    /// Optional one-shot prompt (headless print mode; fails closed on unconfirmed writes)
+    #[arg(short = 'p', long)]
+    pub print: Option<String>,
+
+    /// Append text to the system prompt
+    #[arg(long)]
+    pub append_system_prompt: Option<String>,
+
+    /// Lease TTL in seconds
+    #[arg(long, env = "QWEN4_LEASE_TTL_S", default_value_t = 60)]
+    pub lease_ttl_s: u64,
+
+    /// Heartbeat interval in milliseconds
+    #[arg(long, env = "QWEN4_HEARTBEAT_MS", default_value_t = 20000)]
+    pub heartbeat_ms: u64,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonArgs {
+    /// HTTP bind address
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// HTTP listen port
+    #[arg(long, default_value_t = 8787)]
+    pub port: u16,
+
+    /// Path to qwen4-engine binary
+    #[arg(long, default_value = "qwen4-engine")]
+    pub engine: String,
+
+    /// Path to Qwen4 .strata checkpoint
+    #[arg(long)]
+    pub model: PathBuf,
+
+    /// Path to Qwen4 tokenizer.json
+    #[arg(long)]
+    pub tokenizer: PathBuf,
+
+    /// Path to PLE GGUF table
+    #[arg(long = "ple-gguf")]
+    pub ple_gguf: Option<PathBuf>,
+
+    /// I/O mode for PLE table
+    #[arg(long = "ple-io", default_value = "direct", value_parser = ["auto", "direct", "ram", "mmap"])]
+    pub ple_io: String,
+
+    /// Storage mode for embed_tokens
+    #[arg(long = "embed-io", default_value = "disk", value_parser = ["auto", "disk", "host", "gpu"])]
+    pub embed_io: String,
+
+    /// Path to MTP drafter .strata checkpoint
+    #[arg(long)]
+    pub mtp: Option<PathBuf>,
+
+    /// Path to Vision .strata checkpoint
+    #[arg(long)]
+    pub vision: Option<PathBuf>,
+
+    /// StaticPool memory cap in MiB
+    #[arg(long = "pool-mib", default_value_t = 18432)]
+    pub pool_mib: usize,
+
+    /// KV cache quantization format
+    #[arg(long, default_value = "int8", value_parser = ["fp16", "int8", "fp8", "k8v4", "q4_0"])]
+    pub kv: String,
+
+    /// Max context window tokens
+    #[arg(long = "max-ctx", default_value_t = 32768)]
+    pub max_ctx: usize,
+
+    /// Prefill chunk size
+    #[arg(long, default_value_t = 1024)]
+    pub chunk: usize,
+
+    /// MTP draft depth
+    #[arg(long, default_value_t = 2)]
+    pub spec: usize,
+
+    /// Suffix lookup min match
+    #[arg(long, default_value_t = 4)]
+    pub lookup: usize,
+
+    /// Model ID advertised by /v1/models
+    #[arg(long = "model-id", default_value = "qwen4-35b-a3b-compact")]
+    pub model_id: String,
+
+    /// Default Qwen4 reasoning effort
+    #[arg(long = "default-effort", default_value = "high", value_parser = ["off", "low", "high", "xhigh"])]
+    pub default_effort: String,
+
+    /// Disk KV/GDN checkpoint directory
+    #[arg(long = "cache-dir", default_value_os_t = default_cache_dir())]
+    pub cache_dir: PathBuf,
+
+    /// Max disk cache size in GiB
+    #[arg(long = "cache-max-gib", default_value_t = 16.0)]
+    pub cache_max_gib: f64,
+
+    /// Auto-checkpoint interval in tokens during long tool loops
+    #[arg(long = "checkpoint-interval", default_value_t = 4096)]
+    pub checkpoint_interval: usize,
+
+    /// Load model weights immediately on startup instead of waiting for a lease/request
+    #[arg(long = "eager-load", default_value_t = false)]
+    pub eager_load: bool,
+
+    /// Required free RAM headroom (MiB) above model footprint before loading
+    #[arg(long = "ram-headroom-mib", default_value_t = 1536)]
+    pub ram_headroom_mib: u64,
+
+    /// Override estimated model RAM footprint in MiB (0 = auto-estimate)
+    #[arg(long = "required-ram-mib", default_value_t = 0)]
+    pub required_ram_mib: u64,
+
+    /// Seconds to keep weights loaded after the last client lease closes
+    #[arg(long = "lease-grace", default_value_t = 15.0)]
+    pub lease_grace: f64,
+
+    /// Optional idle unload timeout in seconds even with active leases (0 = disabled)
+    #[arg(long = "idle-timeout", default_value_t = 0.0)]
+    pub idle_timeout: f64,
+
+    /// Extra flag passed to qwen4-engine (repeatable)
+    #[arg(long = "extra-engine-arg")]
+    pub extra_engine_arg: Vec<String>,
+
+    /// Log level (ERROR, WARN, INFO, DEBUG)
+    #[arg(long = "log-level", default_value = "INFO")]
+    pub log_level: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DownloadArgs {
+    /// Model pack tier (compact or balanced)
+    #[arg(long, default_value = "compact", value_parser = ["compact", "balanced"])]
+    pub tier: String,
+
+    /// PLE n-gram table format (q4 or q8)
+    #[arg(long, default_value = "q4", value_parser = ["q4", "q8"])]
+    pub ple: String,
+
+    /// Skip MTP speculative drafter sidecar (375 MB)
+    #[arg(long = "no-mtp", default_value_t = false)]
+    pub no_mtp: bool,
+
+    /// Skip Vision encoder shard (893 MB)
+    #[arg(long = "no-vision", default_value_t = false)]
+    pub no_vision: bool,
+
+    /// Skip SHA-256 check when an existing file matches exact size
+    #[arg(long = "skip-verify", default_value_t = false)]
+    pub skip_verify: bool,
+
+    /// Copy matching files from a local directory before downloading
+    #[arg(long = "copy-from")]
+    pub copy_from: Option<PathBuf>,
+
+    /// Print download plan without downloading
+    #[arg(long = "dry-run", default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Target directory for downloaded checkpoints
+    pub target_dir: Option<PathBuf>,
+}

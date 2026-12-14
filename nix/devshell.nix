@@ -1,18 +1,26 @@
 {
   mkShell,
-  python3,
-  ruff,
+  rustc,
+  cargo,
+  rustfmt,
+  clippy,
+  pkg-config,
+  sqlite,
+  openssl,
   nixfmt,
 }:
 
 mkShell {
-  name = "pi-adapter-dev";
+  name = "chardx-dev";
   packages = [
-    (python3.withPackages (ps: [
-      ps.tokenizers
-      ps.pytest
-    ]))
-    ruff
+    rustc
+    cargo
+    rustfmt
+    clippy
+    pkg-config
+    sqlite
+    openssl
     nixfmt
   ];
+  CARGO_BUILD_JOBS = "2";
 }
