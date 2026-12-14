@@ -11,11 +11,11 @@ All strings, schemas, constants, and algorithms in this specification were extra
   - `@earendil-works/pi-coding-agent` `v1.8.0` (`dist/core/system-prompt.js`, `dist/core/resource-loader.js`, `dist/core/skills.js`, `dist/core/defaults.js`, `dist/core/settings-manager.js`, `dist/core/settings-defaults.js`, `dist/core/agent-session.js`, `dist/core/sdk.js`, `dist/core/messages.js`, `dist/core/slash-commands.js`, `dist/core/bash-executor.js`, `dist/core/prompt-templates.js`, `dist/core/session-manager.js`, `dist/core/compaction/{compaction,branch-summarization,utils}.js`, `dist/core/tools/{index,read,write,edit,edit-diff,bash,grep,find,ls,truncate,path-utils,output-accumulator}.js`, `dist/utils/{paths,output-files,shell,text,mime,image-process,image-resize,image-resize-core}.js`, `dist/cli/file-processor.js`, `dist/modes/interactive/interactive-mode.js`)
   - `@earendil-works/pi-ai` `v1.8.0` (`dist/api/{openai-responses,openai-responses-shared,transform-messages,simple-options,constrained-sampling}.js`, `dist/utils/{transcript,text,validation}.js`, `dist/models.js`)
   - `@earendil-works/pi-agent-core` `v1.8.0` (`dist/agent-loop.js`)
-- **Existing `/HARNESS` adapter and server:**
-  - `/HARNESS/pi_extension/qwen4-stateful.ts`
-  - `/HARNESS/pi_extension/confirm-writes.ts`
-  - `/HARNESS/qwen4_harness/{qwen4_format.py,responses_api.py,server.py,manager.py,cli.py}`
-  - `/HARNESS/nix/{pi-qwen4.nix,home-module.nix}`
+- **Pre-Rust reference implementation (git commit `977d75e`):**
+  - `pi_extension/qwen4-stateful.ts`
+  - `pi_extension/confirm-writes.ts`
+  - `qwen4_harness/{qwen4_format.py,responses_api.py,server.py,manager.py,cli.py}`
+  - `nix/{pi-qwen4.nix,home-module.nix}`
 
 ---
 
