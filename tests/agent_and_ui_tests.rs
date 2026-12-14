@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-use chardx::client::{ClientMetrics, DaemonClient};
+use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient};
 use chardx::config::ChatArgs;
 use chardx::engine::{
     DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, LoadResult,
@@ -22,8 +23,9 @@ use chardx::state_store::StateStore;
 use chardx::tokenizer::Qwen4Tokenizer;
 use chardx::tools::gate::describe_tool_call;
 use chardx::tools::{SessionToolEnv, execute_tool};
-use chardx::tui::run_headless_print;
+use chardx::tui::session::{NoticeLevel, SessionEntry};
 use chardx::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
+use chardx::tui::{HELP_TEXT, run_headless_print};
 
 struct ScriptedEngine {
     tok: Qwen4Tokenizer,
@@ -307,11 +309,30 @@ async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
     store.close();
 }
 
-#[test]
-fn tui_renders_all_three_indicators_and_both_modals() {
-    let backend = TestBackend::new(100, 30);
-    let mut terminal = Terminal::new(backend).unwrap();
+fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buf.area.width)
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
 
+fn is_emoji_codepoint(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x1F000..=0x1FFFF
+            | 0x2600..=0x27BF
+            | 0x2300..=0x23FF
+            | 0x2B00..=0x2BFF
+            | 0x25B6
+            | 0x25C0
+            | 0x2139
+            | 0xFE0F
+            | 0x200D
+    )
+}
+
+#[test]
+fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
     let load_prog = LoadProgressSnapshot {
         state: "loading".into(),
         stage: "experts".into(),
@@ -342,41 +363,67 @@ fn tui_renders_all_three_indicators_and_both_modals() {
         active_tool: None,
     };
 
-    // 1. Render main view with all 3 live indicators visible
-    terminal
-        .draw(|f| {
-            let st = UiViewState {
-                model_id: "qwen4-35b-a3b-compact",
-                thinking_level: "medium",
-                engine_loaded: false,
-                lease_held: false,
-                load_progress: &load_prog,
-                metrics: &metrics,
-                max_ctx: 32768,
-                entries: &[],
-                streaming: &streaming,
-                show_thinking: true,
-                scroll_from_bottom: 0,
-                input: "",
-                cursor_chars: 0,
-                modal: None,
-                tick: 5,
-            };
-            render_ui(f, &st);
-        })
-        .unwrap();
-    let buf_text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(buf_text.contains("Loading Qwen4 [experts]"), "missing loading bar");
-    assert!(buf_text.contains("36.8 tok/s"), "missing live TPS indicator");
-    assert!(buf_text.contains("ctx: 4.2k / 32.8k (13%)"), "missing ctx gauge");
+    // 1. Verify narrow (80 cols) and wide (140 cols) layout: context bar + TPS in top row,
+    //    weight-loading banner below it, zero footer clutter.
+    for width in [80u16, 140u16] {
+        let backend = TestBackend::new(width, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let st = UiViewState {
+                    model_id: "qwen4-35b-a3b-compact",
+                    thinking_level: "medium",
+                    engine_loaded: false,
+                    load_progress: &load_prog,
+                    metrics: &metrics,
+                    max_ctx: 32768,
+                    entries: &[],
+                    streaming: &streaming,
+                    show_thinking: true,
+                    scroll_from_bottom: 0,
+                    input: "",
+                    cursor_chars: 0,
+                    modal: None,
+                    tick: 5,
+                };
+                render_ui(f, &st);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row = buffer_row_text(buf, 0);
+        let think_pos = top_row
+            .find("think:medium")
+            .unwrap_or_else(|| panic!("missing think:medium in top row at w={width}: {top_row:?}"));
+        let ctx_pos = top_row
+            .find("ctx 4.2k/32.8k (13%)")
+            .unwrap_or_else(|| panic!("missing top ctx gauge at w={width}: {top_row:?}"));
+        let tps_pos = top_row
+            .find("36.8 tok/s")
+            .unwrap_or_else(|| panic!("missing top TPS at w={width}: {top_row:?}"));
+        assert!(
+            think_pos < ctx_pos && ctx_pos < tps_pos,
+            "expected think < ctx < tps at w={width}: {top_row:?}"
+        );
 
-    // 2. Render 507 Low-RAM modal
+        let full_text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            full_text.contains("Loading Qwen4 [experts]"),
+            "missing loading bar at w={width}"
+        );
+        // Context bar is on top ONLY, and no always-visible footer / daemon status clutter.
+        let bottom_rows: String = (24..30).map(|y| buffer_row_text(buf, y)).collect();
+        assert!(!bottom_rows.contains("ctx "), "ctx bar leaked into bottom rows");
+        for forbidden in ["Enter:send", "Esc:abort", "Ctrl+T:think", "lease:on", "lease:off"] {
+            assert!(
+                !full_text.contains(forbidden),
+                "unexpected UI clutter {forbidden:?} at w={width}"
+            );
+        }
+    }
+
+    // 2. Once ready (not loading), loading bar disappears cleanly and modals render properly.
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
     let low_ram = ActiveModal::LowRam {
         check: MemoryCheck {
             mem_total_mib: 27699,
@@ -396,7 +443,6 @@ fn tui_renders_all_three_indicators_and_both_modals() {
                 model_id: "qwen4-35b-a3b-compact",
                 thinking_level: "medium",
                 engine_loaded: false,
-                lease_held: false,
                 load_progress: &LoadProgressSnapshot::default(),
                 metrics: &metrics,
                 max_ctx: 32768,
@@ -412,14 +458,11 @@ fn tui_renders_all_three_indicators_and_both_modals() {
             render_ui(f, &st);
         })
         .unwrap();
-    let buf_ram: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(buf_ram.contains("Load anyway (ignore RAM check)"));
+    let buf_ram = terminal.backend().buffer();
+    let ram_text: String = buf_ram.content.iter().map(|c| c.symbol()).collect();
+    assert!(!ram_text.contains("Model Weight Loading"));
+    assert!(buffer_row_text(buf_ram, 0).contains("unloaded"));
+    assert!(ram_text.contains("Load anyway (ignore RAM check)"));
 
     // 3. Render Write-Approval modal
     let approve = ActiveModal::ApproveTool {
@@ -431,7 +474,6 @@ fn tui_renders_all_three_indicators_and_both_modals() {
                 model_id: "qwen4-35b-a3b-compact",
                 thinking_level: "medium",
                 engine_loaded: true,
-                lease_held: true,
                 load_progress: &LoadProgressSnapshot::default(),
                 metrics: &metrics,
                 max_ctx: 32768,
@@ -447,13 +489,160 @@ fn tui_renders_all_three_indicators_and_both_modals() {
             render_ui(f, &st);
         })
         .unwrap();
-    let buf_app: String = terminal
+    let buf_app = terminal.backend().buffer();
+    let app_text: String = buf_app.content.iter().map(|c| c.symbol()).collect();
+    assert!(app_text.contains("Approve bash command"));
+    assert!(app_text.contains("$ cargo test"));
+}
+
+#[test]
+fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
+    // 1. Startup empty transcript cells MUST have bg == Color::Reset (never Color::Black / dark RGB).
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let idle_metrics = ClientMetrics {
+        max_ctx: 32768,
+        ..ClientMetrics::default()
+    };
+    terminal
+        .draw(|f| {
+            let st = UiViewState {
+                model_id: "qwen4-35b-a3b-compact",
+                thinking_level: "medium",
+                engine_loaded: true,
+                load_progress: &LoadProgressSnapshot::default(),
+                metrics: &idle_metrics,
+                max_ctx: 32768,
+                entries: &[],
+                streaming: &StreamingView::default(),
+                show_thinking: true,
+                scroll_from_bottom: 0,
+                input: "",
+                cursor_chars: 0,
+                modal: None,
+                tick: 0,
+            };
+            render_ui(f, &st);
+        })
+        .unwrap();
+    let startup_buf = terminal.backend().buffer();
+    for y in 0..startup_buf.area.height {
+        for x in 0..startup_buf.area.width {
+            let cell = &startup_buf[(x, y)];
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "startup cell ({x},{y}) {:?} has non-Reset bg {:?}",
+                cell.symbol(),
+                cell.bg
+            );
+        }
+    }
+
+    // 2. Render all 7 tool types, results, notices, compaction, and /help; assert zero emojis.
+    let entries = vec![
+        SessionEntry::User {
+            text: "inspect project".into(),
+        },
+        SessionEntry::Assistant {
+            response_id: Some("resp_1".into()),
+            reasoning: "planning".into(),
+            text: "Checking files.".into(),
+            tool_calls: ["read", "edit", "write", "bash", "grep", "find", "ls"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| ClientToolCall {
+                    fc_id: format!("fc_{i}"),
+                    call_id: format!("call_{i}"),
+                    name: (*name).to_string(),
+                    arguments: r#"{"path":"src/main.rs"}"#.into(),
+                })
+                .collect(),
+            stop_reason: "completed".into(),
+        },
+        SessionEntry::ToolResult {
+            call_id: "call_0".into(),
+            tool_name: "read".into(),
+            output_value: json!("ok"),
+            display_text: "ok".into(),
+            is_error: false,
+        },
+        SessionEntry::ToolResult {
+            call_id: "call_3".into(),
+            tool_name: "bash".into(),
+            output_value: json!("err"),
+            display_text: "err".into(),
+            is_error: true,
+        },
+        SessionEntry::Compaction {
+            summary: "Goal: polish TUI".into(),
+        },
+        SessionEntry::Notice {
+            text: HELP_TEXT.into(),
+            level: NoticeLevel::Info,
+        },
+    ];
+
+    let tall_backend = TestBackend::new(110, 60);
+    let mut tall_term = Terminal::new(tall_backend).unwrap();
+    tall_term
+        .draw(|f| {
+            let st = UiViewState {
+                model_id: "qwen4-35b-a3b-compact",
+                thinking_level: "medium",
+                engine_loaded: true,
+                load_progress: &LoadProgressSnapshot::default(),
+                metrics: &idle_metrics,
+                max_ctx: 32768,
+                entries: &entries,
+                streaming: &StreamingView {
+                    active: true,
+                    reasoning: String::new(),
+                    text: String::new(),
+                    active_tool: Some("bash".into()),
+                },
+                show_thinking: true,
+                scroll_from_bottom: 0,
+                input: "",
+                cursor_chars: 0,
+                modal: None,
+                tick: 2,
+            };
+            render_ui(f, &st);
+        })
+        .unwrap();
+
+    let rendered: String = tall_term
         .backend()
         .buffer()
         .content
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(buf_app.contains("Approve bash command"));
-    assert!(buf_app.contains("$ cargo test"));
+    for ch in rendered.chars() {
+        assert!(
+            !is_emoji_codepoint(ch),
+            "found emoji codepoint U+{:04X} ({ch:?}) in rendered TUI",
+            ch as u32
+        );
+    }
+    for expected in [
+        "› read",
+        "~ edit",
+        "+ write",
+        "$ bash",
+        "/ grep",
+        "? find",
+        "≡ ls",
+        "$ running bash",
+        "Keybindings:",
+        "Shift+Enter / Alt+Enter",
+        "/compact",
+        "!<cmd>",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing expected rendered text {expected:?}"
+        );
+    }
 }

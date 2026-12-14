@@ -7,10 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crossterm::cursor::MoveTo;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
+use crossterm::style::{Attribute as CAttribute, ResetColor, SetAttribute};
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear as TermClear, ClearType as TermClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -33,6 +36,30 @@ use crate::tools::{
 };
 use crate::tui::session::{NoticeLevel, SessionEntry, SessionState, clamp_thinking_level};
 use crate::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
+
+pub const HELP_TEXT: &str = "\
+Keybindings:
+  Enter                    Send prompt
+  Shift+Enter / Alt+Enter  Insert newline
+  Ctrl+T                   Toggle thinking block display
+  Esc                      Abort active generation / close modal
+  Ctrl+C                   Abort generation, clear input, or quit
+  Ctrl+U                   Clear prompt input
+  Ctrl+D                   Release lease and exit
+  PgUp / PgDn / Up / Down  Scroll transcript
+
+Slash commands:
+  /help                    Show this help (keybindings & commands)
+  /load                    Load local Qwen4 weights (with RAM check & progress bar)
+  /unload                  Unload Qwen4 weights immediately to free RAM
+  /compact [focus]         Compact conversation history into a summary checkpoint
+  /thinking [level]        Set reasoning level (off|minimal|low|medium|high|xhigh)
+  /new                     Start a new session (clears history & previous_response_id)
+  /session                 Show session, engine, and context stats
+  /tools                   Show active tools
+  /quit                    Release lease and exit
+  !<cmd>                   Run shell command (output included in context)
+  !!<cmd>                  Run shell command (output excluded from context)";
 
 enum AppEvent {
     Progress(ProgressUpdateEvent),
@@ -668,7 +695,7 @@ impl TuiRuntime {
                 self.metrics.used_tokens = 0;
                 self.metrics.cached_tokens = 0;
                 self.metrics.output_tokens = 0;
-                self.notice(NoticeLevel::Info, "✓ New session started");
+                self.notice(NoticeLevel::Info, "New session started.");
             }
             "thinking" => {
                 if arg.is_empty() {
@@ -760,22 +787,8 @@ impl TuiRuntime {
             "tools" => {
                 self.notice(NoticeLevel::Info, format!("Active tools: {}", self.args.tools));
             }
-            "help" => {
-                self.notice(
-                    NoticeLevel::Info,
-                    "Slash commands:\n\
-                     /load                 Load local Qwen4 weights (with RAM check & progress bar)\n\
-                     /unload               Unload Qwen4 weights immediately to free RAM\n\
-                     /new                  Start a new session (clears history & previous_response_id)\n\
-                     /compact [focus]      Compact conversation history into a summary checkpoint\n\
-                     /thinking [level]     Set reasoning level (off|minimal|low|medium|high|xhigh)\n\
-                     /session              Show session, engine, and context stats\n\
-                     /tools                Show active tools\n\
-                     /quit                 Release lease and exit\n\
-                     !<cmd> / !!<cmd>      Run shell command (included / excluded from context)\n\
-                     Ctrl+T                Toggle thinking block display\n\
-                     Esc / Ctrl+C          Abort active generation",
-                );
+            "help" | "h" | "?" => {
+                self.notice(NoticeLevel::Info, HELP_TEXT);
             }
             other => {
                 self.notice(
@@ -902,7 +915,22 @@ impl TuiRuntime {
             KeyCode::Down => {
                 self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(2);
             }
-            KeyCode::Enter => self.handle_submit(),
+            KeyCode::Enter => {
+                if key.modifiers.contains(KeyModifiers::SHIFT)
+                    || key.modifiers.contains(KeyModifiers::ALT)
+                {
+                    let byte_idx = self
+                        .input
+                        .char_indices()
+                        .nth(self.cursor_chars)
+                        .map(|(i, _)| i)
+                        .unwrap_or(self.input.len());
+                    self.input.insert(byte_idx, '\n');
+                    self.cursor_chars += 1;
+                } else {
+                    self.handle_submit();
+                }
+            }
             KeyCode::Left => {
                 self.cursor_chars = self.cursor_chars.saturating_sub(1);
             }
@@ -1226,16 +1254,26 @@ pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), ResetColor, LeaveAlternateScreen);
         prev_hook(info);
     }));
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
-        .map_err(|e| format!("Failed to enter alternate screen: {e}"))?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        SetAttribute(CAttribute::Reset),
+        ResetColor,
+        TermClear(TermClearType::All),
+        MoveTo(0, 0),
+    )
+    .map_err(|e| format!("Failed to enter alternate screen: {e}"))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("Failed to init terminal: {e}"))?;
+    terminal
+        .clear()
+        .map_err(|e| format!("Failed to clear terminal: {e}"))?;
 
     let mut term_events = EventStream::new();
     let mut ui_tick = tokio::time::interval(Duration::from_millis(80));
@@ -1250,7 +1288,6 @@ pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
                         model_id: &rt.session.model_id,
                         thinking_level: &rt.session.thinking_level,
                         engine_loaded: rt.engine_loaded,
-                        lease_held: rt.lease_held,
                         load_progress: &rt.load_progress,
                         metrics: &rt.metrics,
                         max_ctx: rt.session.context_window,
@@ -1306,7 +1343,7 @@ pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
 
     // Cleanly restore terminal and release lease!
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(terminal.backend_mut(), ResetColor, LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
     prog_handle.abort();
@@ -1316,4 +1353,76 @@ pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
     }
 
     loop_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_runtime() -> TuiRuntime {
+        let args = ChatArgs {
+            url: "http://127.0.0.1:8787/v1".into(),
+            model: "qwen4-35b-a3b-compact".into(),
+            context_window: 32768,
+            max_tokens: 8192,
+            thinking: "medium".into(),
+            tools: "read,bash,edit,write".into(),
+            allow_unconfirmed_writes: false,
+            print: None,
+            append_system_prompt: None,
+            lease_ttl_s: 60,
+            heartbeat_ms: 20000,
+        };
+        let client = DaemonClient::new(&args.url).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        TuiRuntime::new(args, PathBuf::from("."), client, tx)
+    }
+
+    #[test]
+    fn help_command_populates_keybindings_and_slash_commands() {
+        let mut rt = test_runtime();
+        rt.input = "/help".into();
+        rt.cursor_chars = rt.input.chars().count();
+        rt.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(rt.session.entries.len(), 1);
+        match &rt.session.entries[0] {
+            SessionEntry::Notice { text, level } => {
+                assert_eq!(*level, NoticeLevel::Info);
+                for needle in [
+                    "Enter",
+                    "Shift+Enter",
+                    "Alt+Enter",
+                    "Ctrl+T",
+                    "Esc",
+                    "Ctrl+C",
+                    "PgUp / PgDn",
+                    "/help",
+                    "/load",
+                    "/unload",
+                    "/compact",
+                    "/thinking",
+                    "/new",
+                    "/session",
+                    "!<cmd>",
+                ] {
+                    assert!(text.contains(needle), "missing {needle:?} in /help output");
+                }
+            }
+            other => panic!("expected Notice entry from /help, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shift_and_alt_enter_insert_newlines_without_submitting() {
+        let mut rt = test_runtime();
+        rt.input = "line1".into();
+        rt.cursor_chars = 5;
+        rt.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        rt.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        rt.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        rt.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(rt.input, "line1\na\nb");
+        assert!(rt.session.entries.is_empty());
+    }
 }

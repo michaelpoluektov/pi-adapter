@@ -19,10 +19,9 @@
 - **`chardx` (`chardx chat` / compat binary `pi-qwen4`):**
   - Native `ratatui` + `crossterm` coding-agent TUI with exact `pi 1.8.0` model-visible prompt and tool parity (see [docs/PI_SPEC.md](docs/PI_SPEC.md)): exact system prompt sections (`AGENTS.md`/`CLAUDE.md` discovery, `<tools>`, `<rules>`, `<cwd>`), native Rust implementations of `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, stateful `previous_response_id` delta turns with 250 ms `HEAD` resumability probe, and a write-approval gate (`read`/`grep`/`find`/`ls` auto-approved; `write`/`edit`/`bash`/others require interactive confirmation; fail-closed in headless `-p` mode unless `--allow-unconfirmed-writes`).
   - Live UI indicators:
-    1. **Model weight-loading progress bar** (byte-accurate progress, stage, GiB/s, and elapsed time via `/v1/engine/progress` SSE).
-    2. **Live generation TPS indicator** (prefill tok/s + rolling-window decode tok/s + average).
-    3. **Context-used indicator** (`ctx: used / max (pct%)`, color-coded green/yellow/red).
-  - Interactive HTTP 507 low-RAM modal (`Retry` / `Load anyway (ignore RAM check)` / `Cancel`), slash commands (`/load`, `/unload`, `/compact`, `/thinking`, `/new`, `/session`, `/tools`, `/quit`), and `!<cmd>`/`!!<cmd>` shell execution.
+    1. **Top header context bar & live TPS** (full-width stretching `ctx used/max (pct%)` gauge to the right of `think:<level>`, color-coded green/yellow/red, with concise live prefill/decode `tok/s` on the right edge and zero footer clutter).
+    2. **Model weight-loading progress bar** (prominent banner beneath the top bar showing byte-accurate progress, stage, GiB/s, and elapsed time via `/v1/engine/progress` SSE, disappearing automatically once ready).
+  - Interactive HTTP 507 low-RAM modal (`Retry` / `Load anyway (ignore RAM check)` / `Cancel`), slash commands (`/help`, `/load`, `/unload`, `/compact`, `/thinking`, `/new`, `/session`, `/tools`, `/quit`), keybindings documented behind `/help` (including `Shift+Enter`/`Alt+Enter` multiline input), and `!<cmd>`/`!!<cmd>` shell execution.
 - **`chardx download-weights` (compat binary `qwen4-download-weights`):**
   - Native Rust resumable weight downloader and SHA-256 verifier for Qwen4 Strata checkpoints and tokenizer files.
 
@@ -62,7 +61,7 @@ programs.pi-qwen4 = {
 ## Local Build, Tests & Usage
 
 ```bash
-# Run unit and integration tests (23 tests; bounded compile parallelism)
+# Run unit and integration tests (26 tests; bounded compile parallelism)
 CARGO_BUILD_JOBS=2 cargo test
 
 # Build stripped release binary
