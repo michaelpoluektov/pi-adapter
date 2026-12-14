@@ -17,6 +17,9 @@ let
       or (throw "services.qwen4-harness: unsupported system ${system}");
   defaultPiPkg =
     self.packages.${system}.pi-qwen4 or (throw "services.qwen4-harness: unsupported system ${system}");
+  defaultDownloadPkg =
+    self.packages.${system}.qwen4-download-weights
+      or (throw "services.qwen4-harness: unsupported system ${system}");
 
   harnessArgs = [
     "--host"
@@ -355,8 +358,14 @@ in
     environment.systemPackages = [
       cfg.package
       cfg.enginePackage
+      defaultDownloadPkg
     ]
     ++ lib.optionals cfg.installPi [ cfg.piPackage ];
+
+    systemd.tmpfiles.rules = [
+      "d ${builtins.dirOf cfg.modelPath} 0755 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.cacheDir} 0750 ${cfg.user} ${cfg.group} -"
+    ];
 
     users.users = lib.mkIf (cfg.createUser && cfg.user != "root") {
       ${cfg.user} = {
@@ -387,6 +396,12 @@ in
       after = [ "local-fs.target" ];
       wantedBy = [ "multi-user.target" ];
       environment = cfg.environment;
+      unitConfig = {
+        ConditionPathExists = [
+          cfg.modelPath
+          cfg.tokenizerPath
+        ];
+      };
 
       serviceConfig = {
         Type = "simple";

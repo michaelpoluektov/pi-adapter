@@ -55,7 +55,14 @@ services.qwen4-harness = {
 };
 ```
 
-Run `pi-qwen4` directly (or `pi` if `programs.pi-qwen4.enable = true` is set in Home Manager).
+Run `qwen4-download-weights` once to fetch and SHA-256 verify the checkpoints into `/var/lib/qwen4` (the systemd unit stays dormant via `ConditionPathExists` until the files exist):
+
+```bash
+sudo qwen4-download-weights /var/lib/qwen4
+sudo systemctl start qwen4-harness
+```
+
+Then run `pi-qwen4` directly (or `pi` if `programs.pi-qwen4.enable = true` is set in Home Manager).
 
 ## Local Usage & Tests
 

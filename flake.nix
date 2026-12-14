@@ -29,9 +29,10 @@
             qwen4-engine = enginePkg;
           };
           pi-qwen4 = pkgs.callPackage ./nix/pi-qwen4.nix { };
+          qwen4-download-weights = pkgs.callPackage ./nix/download-weights.nix { };
         in
         {
-          inherit qwen4-harness pi-qwen4;
+          inherit qwen4-harness pi-qwen4 qwen4-download-weights;
           qwen4-engine = enginePkg;
           default = pi-qwen4;
         }
@@ -53,6 +54,7 @@
           qwen4-engine = final.qwen4-engine;
         };
         pi-qwen4 = final.callPackage ./nix/pi-qwen4.nix { };
+        qwen4-download-weights = final.callPackage ./nix/download-weights.nix { };
       };
 
       nixosModules = {
