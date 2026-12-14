@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen4-harness"
+version = "0.1.0"
+description = "Stateful OpenAI Responses API harness for radeon-slop-engine and pi"
+requires-python = ">=3.11"
+dependencies = [
+  "tokenizers>=0.19",
+]
+
+[project.scripts]
+qwen4-harness = "qwen4_harness.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["qwen4_harness*"]
