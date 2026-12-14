@@ -63,8 +63,16 @@ fn init_logger(level_str: &str) {
 async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     init_logger(&args.log_level);
 
-    info!("Loading tokenizer from {}", args.tokenizer.display());
-    let tok = Qwen4Tokenizer::from_file(&args.tokenizer)?;
+    info!(
+        "Validating tokenizer metadata from {} (mode={})",
+        args.tokenizer.display(),
+        if args.eager_load { "eager" } else { "lazy" }
+    );
+    let tok = if args.eager_load {
+        Qwen4Tokenizer::from_file(&args.tokenizer)?
+    } else {
+        Qwen4Tokenizer::lazy_from_file(&args.tokenizer)?
+    };
     info!("Tokenizer ready (backend={})", tok.backend_name());
 
     let eng_cfg = EngineLaunchConfig {

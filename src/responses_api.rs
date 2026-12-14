@@ -143,9 +143,11 @@ impl ResponsesService {
 
         if let Some(mgr) = &manager {
             let store_clone = Arc::clone(&store);
+            let tok_clone = tokenizer.clone();
             mgr.add_before_unload_hook(Arc::new(move || {
                 let _ = store_clone.flush_hot_slot();
                 store_clone.invalidate_hot_slot();
+                tok_clone.release_resident();
             }));
         }
 
