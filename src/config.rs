@@ -178,12 +178,20 @@ pub struct DaemonArgs {
     pub chunk: usize,
 
     /// MTP draft depth
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 3)]
     pub spec: usize,
+
+    /// MTP cumulative confidence gate threshold (0 = ungated)
+    #[arg(long = "mtp-conf", default_value_t = 0.50)]
+    pub mtp_conf: f64,
 
     /// Suffix lookup min match
     #[arg(long, default_value_t = 4)]
     pub lookup: usize,
+
+    /// Maximum verify window for suffix-lookup hits
+    #[arg(long = "lookup-max-t", default_value_t = 8)]
+    pub lookup_max_t: usize,
 
     /// Model ID advertised by /v1/models
     #[arg(long = "model-id", default_value = "qwen4-35b-a3b-compact")]

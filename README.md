@@ -45,8 +45,10 @@ services.qwen4-harness = {
 
   poolMib = 18432;
   maxContext = 32768;
-  spec = 2;
+  spec = 3;
+  mtpConf = 0.50;
   lookup = 4;
+  lookupMaxT = 8;
   cacheMaxGib = 16;
 };
 

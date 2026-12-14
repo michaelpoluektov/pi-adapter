@@ -88,7 +88,9 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         max_ctx: args.max_ctx,
         chunk: args.chunk,
         spec: args.spec,
+        mtp_conf: args.mtp_conf,
         lookup: args.lookup,
+        lookup_max_t: args.lookup_max_t,
         extra_args: args.extra_engine_arg,
         env: HashMap::new(),
     };

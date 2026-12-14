@@ -220,7 +220,9 @@ pub struct EngineLaunchConfig {
     pub max_ctx: usize,
     pub chunk: usize,
     pub spec: usize,
+    pub mtp_conf: f64,
     pub lookup: usize,
+    pub lookup_max_t: usize,
     pub extra_args: Vec<String>,
     pub env: HashMap<String, String>,
 }
@@ -255,11 +257,17 @@ impl EngineLaunchConfig {
             if self.spec > 0 {
                 cmd.push("--spec".to_string());
                 cmd.push(self.spec.to_string());
+                cmd.push("--mtp-conf".to_string());
+                cmd.push(format!("{:.2}", self.mtp_conf.clamp(0.0, 1.0)));
             }
         }
         if self.lookup > 0 {
             cmd.push("--lookup".to_string());
             cmd.push(self.lookup.to_string());
+            if self.lookup_max_t > 0 {
+                cmd.push("--lookup-max-t".to_string());
+                cmd.push(self.lookup_max_t.to_string());
+            }
         }
         if let Some(vision) = &self.vision_path {
             cmd.push("--vision".to_string());
@@ -1069,5 +1077,33 @@ mod tests {
         assert_eq!(u.total_bytes, 15262613504);
         assert!(u.exact);
         assert!(parse_load_progress_line("INFO model=foo").is_none());
+    }
+
+    #[test]
+    fn build_argv_includes_mtp_conf_and_lookup_max_t() {
+        let cfg = EngineLaunchConfig {
+            engine_bin: "qwen4-engine".to_string(),
+            model_path: PathBuf::from("/m.strata"),
+            ple_path: None,
+            ple_io: "direct".to_string(),
+            embed_io: "disk".to_string(),
+            mtp_path: Some(PathBuf::from("/mtp.strata")),
+            vision_path: None,
+            pool_mib: 18432,
+            kv_format: "int8".to_string(),
+            max_ctx: 32768,
+            chunk: 1024,
+            spec: 3,
+            mtp_conf: 0.50,
+            lookup: 4,
+            lookup_max_t: 8,
+            extra_args: vec![],
+            env: HashMap::new(),
+        };
+        let argv = cfg.build_argv();
+        assert!(argv.windows(2).any(|w| w == ["--spec", "3"]));
+        assert!(argv.windows(2).any(|w| w == ["--mtp-conf", "0.50"]));
+        assert!(argv.windows(2).any(|w| w == ["--lookup", "4"]));
+        assert!(argv.windows(2).any(|w| w == ["--lookup-max-t", "8"]));
     }
 }

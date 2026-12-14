@@ -578,8 +578,10 @@ async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
         kv_format: "int8".to_string(),
         max_ctx: 8192,
         chunk: 1024,
-        spec: 2,
+        spec: 3,
+        mtp_conf: 0.50,
         lookup: 4,
+        lookup_max_t: 8,
         extra_args: vec![],
         env: HashMap::new(),
     };
@@ -812,8 +814,10 @@ done
         kv_format: "int8".into(),
         max_ctx: 4096,
         chunk: 512,
-        spec: 2,
+        spec: 3,
+        mtp_conf: 0.50,
         lookup: 4,
+        lookup_max_t: 8,
         extra_args: vec![],
         env: HashMap::new(),
     };
