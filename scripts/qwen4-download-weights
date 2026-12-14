@@ -11,7 +11,11 @@ WITH_VISION=1
 VERIFY=1
 DRY_RUN=0
 COPY_FROM=""
-TARGET_DIR="/var/lib/qwen4"
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+  TARGET_DIR="/var/lib/qwen4"
+else
+  TARGET_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/qwen4"
+fi
 
 usage() {
   cat <<'EOF'

@@ -9,6 +9,7 @@ Stateful OpenAI Responses API (`/v1/responses`) harness and `pi` (`pi-coding-age
   - Encodes Qwen4-35B-A3B prompts and delta turns directly with `allow_special=false` anti-injection on data text, and streams `<think>...</think>` reasoning deltas, assistant text deltas, and `<tool_call><function=...><parameter=...>` tool calls as Responses API SSE events.
   - Manages on-disk state via `index.sqlite` (response DAG), one append-only `branches/<branch_id>.kv` file per linear branch (`KV_SAVE from_page=prev_pos//64`), and `gdn/<response_id>.gdn` snapshots persisted at user-turn boundaries, slot evictions, and periodic intervals during long tool loops, bounded by an LRU disk quota (`--cache-max-gib`).
 - **`pi_extension/qwen4-stateful.ts` (`pi-qwen4`):** Extension for `pi-coding-agent` that registers the local `qwen4` provider (`api: "openai-responses"`) and hooks `before_provider_request` to send `store: true`, `previous_response_id`, and only the delta input items after the last `qwen4` assistant turn on the active session branch. Probes `HEAD /v1/responses/{id}` so evicted checkpoints fall back automatically to full-input rebuild.
+- **`pi_extension/confirm-writes.ts`:** Interactive `tool_call` approval gate enabled by default in `pi-qwen4` and `programs.pi-qwen4`: read-only tools (`read`, `grep`, `find`, `ls`) run freely, while `write`, `edit`, `bash`, and any non-read-only tool require confirmation via `ctx.ui.confirm` (failing closed without a UI).
 
 ## NixOS Wiring
 

@@ -65,7 +65,12 @@ async function isResponseResumable(responseId: string): Promise<boolean> {
   }
 }
 
+const GUARD = Symbol.for("qwen4.stateful.registered");
+
 export default function qwen4StatefulExtension(pi: AnyRecord) {
+  if ((globalThis as AnyRecord)[GUARD]) return;
+  (globalThis as AnyRecord)[GUARD] = true;
+
   pi.registerProvider(PROVIDER_ID, {
     baseUrl: BASE_URL,
     apiKey: process.env.QWEN4_API_KEY || "local",

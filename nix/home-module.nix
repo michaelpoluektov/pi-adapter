@@ -35,6 +35,12 @@ in
       description = "Install `qwen4-stateful.ts` into `~/.pi/agent/extensions/` so plain `pi` also sees the `qwen4` provider.";
     };
 
+    confirmWrites = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Install `qwen4-confirm-writes.ts` so `write`, `edit`, `bash`, and other non-read-only tools require interactive approval.";
+    };
+
     harnessUrl = lib.mkOption {
       type = lib.types.str;
       default = "http://127.0.0.1:8787/v1";
@@ -66,6 +72,12 @@ in
     home.file.".pi/agent/extensions/qwen4-stateful.ts" = lib.mkIf cfg.installGlobalExtension {
       source = ../pi_extension/qwen4-stateful.ts;
     };
+
+    home.file.".pi/agent/extensions/qwen4-confirm-writes.ts" =
+      lib.mkIf (cfg.installGlobalExtension && cfg.confirmWrites)
+        {
+          source = ../pi_extension/confirm-writes.ts;
+        };
 
     home.sessionVariables = {
       QWEN4_HARNESS_URL = cfg.harnessUrl;
