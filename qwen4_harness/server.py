@@ -33,6 +33,16 @@ def create_http_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _read_json_body(self) -> dict[str, Any]:
+            clen = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(clen) if clen > 0 else b"{}"
+            if not raw.strip():
+                return {}
+            body = json.loads(raw.decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("JSON body must be an object")
+            return body
+
         def _parse_path(self) -> str:
             return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
 
@@ -56,6 +66,9 @@ def create_http_server(
             if path == "/health":
                 self._send_json(200, service.health_payload())
                 return
+            if path == "/v1/engine/status":
+                self._send_json(200, service.engine_status())
+                return
             if path == "/v1/models":
                 self._send_json(200, service.models_payload())
                 return
@@ -74,6 +87,12 @@ def create_http_server(
 
         def do_DELETE(self) -> None:
             path = self._parse_path()
+            if path.startswith("/v1/engine/leases/"):
+                cid = urllib.parse.unquote(path[len("/v1/engine/leases/") :])
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                immediate = qs.get("immediate", ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, service.release_lease(cid, immediate=immediate))
+                return
             if path.startswith("/v1/responses/"):
                 rid = urllib.parse.unquote(path[len("/v1/responses/") :])
                 ok = service.delete_response(rid)
@@ -89,21 +108,45 @@ def create_http_server(
 
         def do_POST(self) -> None:
             path = self._parse_path()
+            if path == "/v1/engine/leases":
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(400, ApiError(400, f"Malformed JSON body: {exc}").to_body())
+                    return
+                try:
+                    status = service.acquire_lease(body)
+                    self._send_json(200, status)
+                except ApiError as exc:
+                    self._send_json(exc.status, exc.to_body())
+                except Exception as exc:
+                    log.exception("Unhandled error in POST /v1/engine/leases")
+                    self._send_json(500, ApiError(500, str(exc), code="internal_error").to_body())
+                return
+
+            if path == "/v1/engine/unload":
+                try:
+                    self._send_json(200, service.unload_engine())
+                except ApiError as exc:
+                    self._send_json(exc.status, exc.to_body())
+                except Exception as exc:
+                    log.exception("Unhandled error in POST /v1/engine/unload")
+                    self._send_json(500, ApiError(500, str(exc), code="internal_error").to_body())
+                return
+
             if path != "/v1/responses":
                 self._send_json(
                     404,
                     ApiError(
                         404,
-                        f"Unsupported endpoint '{path}'. Only stateful POST /v1/responses is enabled.",
+                        f"Unsupported endpoint '{path}'. Only stateful POST /v1/responses and /v1/engine/* are enabled.",
                         code="not_found",
                     ).to_body(),
                 )
                 return
 
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(clen) if clen > 0 else b"{}"
-                body = json.loads(raw.decode("utf-8"))
+                body = self._read_json_body()
             except Exception as exc:
                 self._send_json(400, ApiError(400, f"Malformed JSON body: {exc}").to_body())
                 return

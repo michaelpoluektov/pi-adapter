@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .engine import EngineClient, EngineError
+from .manager import EngineManager, InsufficientMemoryError
 from .qwen4_format import (
     ParsedToolCall,
     Qwen4StreamParser,
@@ -28,20 +29,28 @@ from .tokenizer import Qwen4Tokenizer
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str, code: str = "invalid_request_error") -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        code: str = "invalid_request_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
         self.code = code
+        self.details = details
 
     def to_body(self) -> dict[str, Any]:
-        return {
-            "error": {
-                "message": self.message,
-                "type": "invalid_request_error" if self.status < 500 else "server_error",
-                "code": self.code,
-            }
+        err: dict[str, Any] = {
+            "message": self.message,
+            "type": "invalid_request_error" if self.status < 500 else "server_error",
+            "code": self.code,
         }
+        if self.details is not None:
+            err["details"] = self.details
+        return {"error": err}
 
 
 @dataclass
@@ -69,13 +78,72 @@ class ResponsesService:
         tokenizer: Qwen4Tokenizer,
         store: StateStore,
         config: HarnessConfig | None = None,
+        manager: EngineManager | None = None,
     ) -> None:
         self.engine = engine
+        self.manager = manager if manager is not None else (engine if isinstance(engine, EngineManager) else None)
         self.tok = tokenizer
         self.store = store
         self.cfg = config or HarnessConfig()
-        # Serializes active GPU slot-0 turns; read-only queries (GET/HEAD) stay lock-free.
-        self._exec_lock = threading.Lock()
+        # Serializes active GPU slot-0 turns and engine load/unload; GET/HEAD stay lock-free.
+        self._exec_lock = self.manager.exec_lock if self.manager is not None else threading.Lock()
+        if self.manager is not None:
+            self.manager.add_before_unload_hook(self._on_before_engine_unload)
+
+    def _on_before_engine_unload(self) -> None:
+        try:
+            self.store.flush_hot_slot()
+        finally:
+            self.store.invalidate_hot_slot()
+
+    def engine_status(self) -> dict[str, Any]:
+        if self.manager is not None:
+            return self.manager.status_payload()
+        return {
+            "loaded": True,
+            "active_leases": 0,
+            "leases": [],
+            "lease_grace_s": 0.0,
+            "grace_remaining_s": 0.0,
+            "idle_timeout_s": 0.0,
+            "loaded_at": None,
+            "load_count": 1,
+            "unload_count": 0,
+            "last_unload_reason": None,
+            "memory": None,
+        }
+
+    def acquire_lease(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ApiError(400, "Request body must be a JSON object")
+        client_id = str(body.get("client_id") or "").strip()
+        if not client_id:
+            raise ApiError(400, "`client_id` must be a non-empty string")
+        ttl_raw = body.get("ttl_s")
+        ttl_s = float(ttl_raw) if ttl_raw is not None else None
+        load = bool(body.get("load", True))
+        force = bool(body.get("force", False))
+        if self.manager is None:
+            return self.engine_status()
+        try:
+            return self.manager.acquire_lease(client_id, ttl_s=ttl_s, load=load, force=force)
+        except InsufficientMemoryError as exc:
+            raise ApiError(507, str(exc), code=exc.code, details=exc.check.to_dict()) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except EngineError as exc:
+            raise ApiError(500, str(exc), code=exc.code) from exc
+
+    def release_lease(self, client_id: str, *, immediate: bool = False) -> dict[str, Any]:
+        if self.manager is None:
+            return self.engine_status()
+        return self.manager.release_lease(client_id, immediate=immediate)
+
+    def unload_engine(self) -> dict[str, Any]:
+        if self.manager is None:
+            return {"unloaded": False, "status": self.engine_status()}
+        unloaded = self.manager.unload(reason="manual", clear_leases=True, blocking=True)
+        return {"unloaded": unloaded, "status": self.manager.status_payload()}
 
     def models_payload(self) -> dict[str, Any]:
         return {
@@ -94,12 +162,14 @@ class ResponsesService:
         }
 
     def health_payload(self) -> dict[str, Any]:
+        loaded = self.manager.is_loaded if self.manager is not None else True
         mem = {}
         vision = {}
-        if self._exec_lock.acquire(blocking=False):
+        if loaded and self._exec_lock.acquire(blocking=False):
             try:
-                mem = self.engine.mem_stats()
-                vision = self.engine.vision_status()
+                if self.manager is None or self.manager.is_loaded:
+                    mem = self.engine.mem_stats()
+                    vision = self.engine.vision_status()
             except Exception:
                 pass
             finally:
@@ -108,6 +178,8 @@ class ResponsesService:
             "status": "ok",
             "model": self.cfg.model_id,
             "tokenizer_backend": self.tok.backend,
+            "engine_loaded": loaded,
+            "engine": self.engine_status(),
             "max_ctx": self.engine.info.max_ctx,
             "spec": self.engine.info.spec,
             "hot_response_id": self.store.hot_response_id,
@@ -192,27 +264,38 @@ class ResponsesService:
         img_tmpdir = Path(tempfile.mkdtemp(prefix="qwen4_img_"))
         try:
             with self._exec_lock:
-                return self._execute_locked(
-                    resp_id=resp_id,
-                    created_at=created_at,
-                    req_model=req_model,
-                    prev_id=prev_id,
-                    instructions=instructions,
-                    raw_input=raw_input,
-                    tools=tools,
-                    effort=effort,
-                    max_out=max_out,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    min_p=min_p,
-                    seed=seed,
-                    spec=spec,
-                    store_flag=store_flag,
-                    img_tmpdir=img_tmpdir,
-                    emit_sse=emit_sse,
-                    abort_event=abort_event,
-                )
+                if self.manager is not None:
+                    try:
+                        self.manager.ensure_loaded_exec_locked(force=False, reason="request")
+                    except InsufficientMemoryError as exc:
+                        raise ApiError(507, str(exc), code=exc.code, details=exc.check.to_dict()) from exc
+                    except EngineError as exc:
+                        raise ApiError(500, str(exc), code=exc.code) from exc
+                try:
+                    return self._execute_locked(
+                        resp_id=resp_id,
+                        created_at=created_at,
+                        req_model=req_model,
+                        prev_id=prev_id,
+                        instructions=instructions,
+                        raw_input=raw_input,
+                        tools=tools,
+                        effort=effort,
+                        max_out=max_out,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        seed=seed,
+                        spec=spec,
+                        store_flag=store_flag,
+                        img_tmpdir=img_tmpdir,
+                        emit_sse=emit_sse,
+                        abort_event=abort_event,
+                    )
+                finally:
+                    if self.manager is not None:
+                        self.manager.mark_activity_done()
         finally:
             shutil.rmtree(img_tmpdir, ignore_errors=True)
 

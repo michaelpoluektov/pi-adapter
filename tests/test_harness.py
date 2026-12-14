@@ -4,13 +4,15 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from qwen4_harness.engine import DecodeResult, EngineInfo, LoadResult, PrefillResult, SaveResult
+from qwen4_harness.engine import DecodeResult, EngineInfo, EngineLaunchConfig, LoadResult, PrefillResult, SaveResult
+from qwen4_harness.manager import EngineManager
 from qwen4_harness.qwen4_format import (
     Qwen4StreamParser,
     encode_delta_prompt,
@@ -408,6 +410,118 @@ class TestStateStoreAndResponsesApi(unittest.TestCase):
         with self.assertRaises(ResponseNotFoundError):
             store.prepare_for_request("resp_missing")
         store.close()
+
+    def test_engine_leases_ram_preflight_and_unload_resume(self) -> None:
+        spawned: list[FakeEngine] = []
+        avail_mib = [12000]  # Below required 17000 + 1500 headroom
+
+        def factory(_cfg: EngineLaunchConfig) -> FakeEngine:
+            eng = FakeEngine(self.tok)
+            spawned.append(eng)
+            return eng
+
+        cfg = EngineLaunchConfig(engine_bin="fake", model_path="/nonexistent/model.strata", pool_mib=18432)
+        mgr = EngineManager(
+            cfg,
+            engine_factory=factory,
+            meminfo_reader=lambda: {"MemTotal": 27698, "MemAvailable": avail_mib[0], "SwapFree": 0},
+            required_ram_mib=17000,
+            ram_headroom_mib=1500,
+            lease_grace_s=0.15,
+            watchdog_interval_s=0.05,
+        )
+        store = StateStore(self.tmp.name, mgr, max_cache_gib=1.0)
+        svc = ResponsesService(engine=mgr, manager=mgr, tokenizer=self.tok, store=store, config=HarnessConfig(model_id="qwen4-test"))
+        srv = create_http_server("127.0.0.1", 0, svc)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. Lazy start: not loaded yet, /health and /v1/models work with 0 spawns
+            st, h = self._http_json(f"{base}/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(h["engine_loaded"])
+            self.assertEqual(len(spawned), 0)
+
+            # 2. Acquire lease under low RAM -> HTTP 507 with exact shortfall details, still 0 spawns
+            st, err = self._http_json(f"{base}/v1/engine/leases", "POST", {"client_id": "pi-1", "ttl_s": 60, "load": True})
+            self.assertEqual(st, 507)
+            self.assertEqual(err["error"]["code"], "insufficient_memory")
+            self.assertEqual(err["error"]["details"]["shortfall_mib"], 6500)
+            self.assertEqual(len(spawned), 0)
+
+            # 3. Free RAM -> Retry succeeds & spawns engine once
+            avail_mib[0] = 20000
+            st, body = self._http_json(f"{base}/v1/engine/leases", "POST", {"client_id": "pi-1", "ttl_s": 60, "load": True})
+            self.assertEqual(st, 200)
+            self.assertTrue(body["loaded"])
+            self.assertEqual(body["active_leases"], 1)
+            self.assertEqual(len(spawned), 1)
+
+            # Second pi instance shares the same loaded engine (refcount = 2)
+            st, body = self._http_json(f"{base}/v1/engine/leases", "POST", {"client_id": "pi-2", "ttl_s": 60, "load": True})
+            self.assertEqual(st, 200)
+            self.assertEqual(body["active_leases"], 2)
+            self.assertEqual(len(spawned), 1)
+
+            # Run a turn so there is saved state on disk
+            st, r1 = self._http_json(f"{base}/v1/responses", "POST", {"model": "qwen4-test", "input": "hello"})
+            self.assertEqual(st, 200)
+            r1_id = r1["id"]
+
+            # Release pi-1 -> still loaded (pi-2 active)
+            st, body = self._http_json(f"{base}/v1/engine/leases/pi-1", "DELETE")
+            self.assertEqual(st, 200)
+            self.assertEqual(body["active_leases"], 1)
+            self.assertTrue(body["loaded"])
+
+            # Release pi-2 -> after grace window (0.15s), watchdog unloads automatically!
+            st, _ = self._http_json(f"{base}/v1/engine/leases/pi-2", "DELETE")
+            self.assertEqual(st, 200)
+            deadline = time.monotonic() + 2.0
+            while mgr.is_loaded and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(mgr.is_loaded)
+
+            # Heartbeat-only renewal (`load: false`) after unload must NOT reload weights
+            st, body = self._http_json(f"{base}/v1/engine/leases", "POST", {"client_id": "pi-1", "ttl_s": 60, "load": False})
+            self.assertEqual(st, 200)
+            self.assertFalse(body["loaded"])
+            self.assertEqual(len(spawned), 1)
+
+            # Force load under low RAM succeeds when explicitly overridden
+            avail_mib[0] = 12000
+            st, body = self._http_json(
+                f"{base}/v1/engine/leases",
+                "POST",
+                {"client_id": "pi-3", "ttl_s": 60, "load": True, "force": True},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(body["loaded"])
+            self.assertEqual(len(spawned), 2)
+
+            # Resume r1 from disk after reload -> cold KV_LOAD + GDN_LOAD into new engine instance!
+            st, r2 = self._http_json(
+                f"{base}/v1/responses",
+                "POST",
+                {"model": "qwen4-test", "previous_response_id": r1_id, "input": "follow up"},
+            )
+            self.assertEqual(st, 200)
+            self.assertGreater(r2["usage"]["input_tokens_details"]["cached_tokens"], 0)
+            self.assertTrue(any(op[0] == "GDN_LOAD" for op in spawned[-1].ops))
+
+            # Manual POST /v1/engine/unload unloads immediately and clears leases
+            st, body = self._http_json(f"{base}/v1/engine/unload", "POST", {})
+            self.assertEqual(st, 200)
+            self.assertTrue(body["unloaded"])
+            self.assertFalse(body["status"]["loaded"])
+            self.assertEqual(body["status"]["active_leases"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            mgr.close()
+            store.close()
 
 
 if __name__ == "__main__":

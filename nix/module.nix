@@ -52,6 +52,17 @@ let
     (toString cfg.cacheMaxGib)
     "--checkpoint-interval"
     (toString cfg.checkpointIntervalTokens)
+    "--ram-headroom-mib"
+    (toString cfg.ramHeadroomMib)
+    "--required-ram-mib"
+    (toString cfg.requiredRamMib)
+    "--lease-grace"
+    (toString cfg.leaseGraceSeconds)
+    "--idle-timeout"
+    (toString cfg.idleTimeoutSeconds)
+  ]
+  ++ lib.optionals cfg.eagerLoad [
+    "--eager-load"
   ]
   ++ lib.optionals (cfg.plePath != null) [
     "--ple-gguf"
@@ -274,6 +285,36 @@ in
       type = lib.types.ints.positive;
       default = 4096;
       description = "Auto-checkpoint interval in tokens during long tool loops.";
+    };
+
+    eagerLoad = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Load model weights immediately on service startup instead of on demand via pi session leases.";
+    };
+
+    ramHeadroomMib = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 1536;
+      description = "Minimum free OS RAM headroom (MiB) required above the model footprint before loading weights.";
+    };
+
+    requiredRamMib = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "Override estimated model RAM footprint in MiB (0 = auto-estimate from checkpoint sizes).";
+    };
+
+    leaseGraceSeconds = lib.mkOption {
+      type = lib.types.number;
+      default = 15;
+      description = "Seconds to keep model weights loaded after the last pi session releases its lease.";
+    };
+
+    idleTimeoutSeconds = lib.mkOption {
+      type = lib.types.number;
+      default = 0;
+      description = "Optional inactivity timeout in seconds to unload weights even while a lease is held (0 = disabled).";
     };
 
     extraEngineArgs = lib.mkOption {

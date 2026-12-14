@@ -6,9 +6,11 @@ import logging
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 
-from .engine import EngineLaunchConfig, SubprocessEngine
+from .engine import EngineLaunchConfig
+from .manager import EngineManager
 from .responses_api import HarnessConfig, ResponsesService
 from .server import create_http_server
 from .state_store import StateStore
@@ -52,6 +54,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=4096,
         help="Auto-checkpoint interval in tokens during long tool loops (default: 4096)",
     )
+    p.add_argument(
+        "--eager-load",
+        action="store_true",
+        help="Load model weights immediately on startup instead of waiting for a lease/request",
+    )
+    p.add_argument(
+        "--ram-headroom-mib",
+        type=int,
+        default=1536,
+        help="Required free RAM headroom (MiB) above model footprint before loading (default: 1536)",
+    )
+    p.add_argument(
+        "--required-ram-mib",
+        type=int,
+        default=0,
+        help="Override estimated model RAM footprint in MiB (0 = auto-estimate)",
+    )
+    p.add_argument(
+        "--lease-grace",
+        type=float,
+        default=15.0,
+        help="Seconds to keep weights loaded after the last client lease closes (default: 15.0)",
+    )
+    p.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=0.0,
+        help="Optional idle unload timeout in seconds even with active leases (0 = disabled)",
+    )
     p.add_argument("--extra-engine-arg", action="append", default=[], help="Extra flag passed to qwen4-engine")
     p.add_argument("--log-level", default="INFO")
     return p.parse_args(argv)
@@ -85,24 +116,32 @@ def main(argv: list[str] | None = None) -> int:
         lookup=args.lookup,
         extra_args=list(args.extra_engine_arg),
     )
-    log.info("Starting engine: %s", " ".join(eng_cfg.build_argv()))
-    engine = SubprocessEngine(eng_cfg)
+    manager = EngineManager(
+        eng_cfg,
+        ram_headroom_mib=args.ram_headroom_mib,
+        required_ram_mib=args.required_ram_mib,
+        lease_grace_s=args.lease_grace,
+        idle_timeout_s=args.idle_timeout,
+        eager_load=args.eager_load,
+    )
     log.info(
-        "Engine READY (max_ctx=%d, kv_pages=%d, spec=%s, images=%s)",
-        engine.info.max_ctx,
-        engine.info.kv_pages,
-        engine.info.spec,
-        engine.info.images,
+        "EngineManager ready (mode=%s, required_mib=%d, headroom_mib=%d, lease_grace=%.1fs, idle_timeout=%.1fs)",
+        "eager" if args.eager_load else "lazy",
+        manager.required_ram_mib,
+        manager.ram_headroom_mib,
+        manager.lease_grace_s,
+        manager.idle_timeout_s,
     )
 
     store = StateStore(
         args.cache_dir,
-        engine,
+        manager,
         max_cache_gib=args.cache_max_gib,
         checkpoint_interval_tokens=args.checkpoint_interval,
     )
     service = ResponsesService(
-        engine=engine,
+        engine=manager,
+        manager=manager,
         tokenizer=tok,
         store=store,
         config=HarnessConfig(
@@ -117,8 +156,6 @@ def main(argv: list[str] | None = None) -> int:
         log.info("Signal %d received, shutting down...", signum)
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
-    import threading
-
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
@@ -127,8 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         httpd.serve_forever()
     finally:
         httpd.server_close()
+        manager.close()
         store.close()
-        engine.close()
         log.info("Shutdown complete.")
     return 0
 

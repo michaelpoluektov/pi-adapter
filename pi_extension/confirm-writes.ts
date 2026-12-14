@@ -62,6 +62,12 @@ export default function confirmWritesExtension(pi: AnyRecord) {
   if ((globalThis as AnyRecord)[GUARD]) return;
   (globalThis as AnyRecord)[GUARD] = true;
 
+  pi.on("session_shutdown", async (event: AnyRecord) => {
+    if (event?.reason === "reload") {
+      (globalThis as AnyRecord)[GUARD] = false;
+    }
+  });
+
   pi.on("tool_call", async (event: AnyRecord, ctx: AnyRecord) => {
     if (process.env.QWEN4_ALLOW_UNCONFIRMED_WRITES === "1") {
       return undefined;
