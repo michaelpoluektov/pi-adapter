@@ -1,6 +1,9 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +17,7 @@ use ratatui::style::Color;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::RwLock;
 
 use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient};
 use chardx::config::ChatArgs;
@@ -26,7 +30,10 @@ use chardx::responses_api::{HarnessConfig, ResponsesService};
 use chardx::server::build_router;
 use chardx::state_store::{CommitParams, StateStore, StoreError};
 use chardx::tokenizer::Qwen4Tokenizer;
-use chardx::tools::gate::describe_tool_call;
+use chardx::tools::gate::{describe_tool_call, execute_tool_with_gate};
+use chardx::tools::sandbox::{
+    FsChange, FsChangeKind, SandboxProbe, bwrap_available, probe_bash,
+};
 use chardx::tools::{SessionToolEnv, execute_tool};
 use chardx::tui::session::{NoticeLevel, SessionEntry};
 use chardx::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
@@ -1347,4 +1354,561 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
             "missing expected rendered text {expected:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// bwrap sandbox & write-checking permission tests
+// ---------------------------------------------------------------------------
+
+static SANDBOX_ENV_LOCK: RwLock<()> = RwLock::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var(key).ok();
+        // SAFETY: callers hold SANDBOX_ENV_LOCK.write() exclusively within this test binary.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold SANDBOX_ENV_LOCK.write() exclusively within this test binary.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+fn sandbox_test_env() -> SessionToolEnv {
+    SessionToolEnv {
+        session_id: "sb-sess-1".into(),
+        provider: "qwen4".into(),
+        model: "qwen4-35b-a3b-compact".into(),
+        reasoning_level: "medium".into(),
+    }
+}
+
+#[tokio::test]
+async fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
+    let _write_guard = SANDBOX_ENV_LOCK.write().await;
+    let _bin_guard = EnvVarGuard::set("CHARDX_BWRAP_BIN", "/nonexistent/chardx-missing-bwrap");
+
+    let dir = TempDir::new().unwrap();
+    let env = sandbox_test_env();
+    let marker = dir.path().join("must_not_exist.txt");
+    let args = json!({ "command": format!("echo nope > {}", marker.display()) });
+
+    match probe_bash(&args, dir.path(), &env, None).await {
+        SandboxProbe::Unavailable(msg) => {
+            assert!(msg.contains("bwrap"), "unexpected unavailable msg: {msg}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert!(!marker.exists(), "probe must not touch host");
+
+    // Headless mode MUST fail closed and NOT execute on host.
+    let blocked = execute_tool_with_gate(
+        "bash",
+        &args,
+        dir.path(),
+        &env,
+        false,
+        false,
+        None,
+        |_| async { panic!("approval callback must not run when has_ui=false") },
+    )
+    .await;
+    assert!(blocked.is_error);
+    assert!(
+        blocked
+            .as_text()
+            .contains("Blocked bash: sandbox unavailable"),
+        "{}",
+        blocked.as_text()
+    );
+    assert!(!marker.exists(), "headless fail-closed must not run command");
+
+    // Interactive mode: denied leaves host untouched.
+    let seen_prompt = Arc::new(Mutex::new(None));
+    let sp = Arc::clone(&seen_prompt);
+    let denied = execute_tool_with_gate(
+        "bash",
+        &args,
+        dir.path(),
+        &env,
+        false,
+        true,
+        None,
+        move |prompt| async move {
+            *sp.lock().unwrap() = Some(prompt);
+            false
+        },
+    )
+    .await;
+    assert!(denied.is_error);
+    assert_eq!(denied.as_text(), "User denied bash execution.");
+    assert!(!marker.exists());
+    let prompt = seen_prompt.lock().unwrap().clone().expect("modal requested");
+    assert!(prompt.message.contains("Sandbox unavailable"), "{}", prompt.message);
+
+    // Interactive mode: approved runs directly on host.
+    let approved = execute_tool_with_gate(
+        "bash",
+        &args,
+        dir.path(),
+        &env,
+        false,
+        true,
+        None,
+        |_| async { true },
+    )
+    .await;
+    assert!(!approved.is_error, "{}", approved.as_text());
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "nope");
+}
+
+#[tokio::test]
+async fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
+    let _write_guard = SANDBOX_ENV_LOCK.write().await;
+    let dir = TempDir::new().unwrap();
+    let env = sandbox_test_env();
+
+    // 1. Binary exiting without writing to --info-fd fails closed as Unavailable.
+    {
+        let fake_bin = if Path::new("/bin/false").exists() {
+            "/bin/false"
+        } else {
+            "false"
+        };
+        let _bin_guard = EnvVarGuard::set("CHARDX_BWRAP_BIN", fake_bin);
+        let args = json!({ "command": "echo should_not_run" });
+
+        match probe_bash(&args, dir.path(), &env, None).await {
+            SandboxProbe::Unavailable(msg) => {
+                assert!(
+                    msg.contains("bwrap failed before launching command"),
+                    "unexpected msg: {msg}"
+                );
+            }
+            other => panic!("expected Unavailable when --info-fd gets EOF, got {other:?}"),
+        }
+
+        let blocked = execute_tool_with_gate(
+            "bash",
+            &args,
+            dir.path(),
+            &env,
+            false,
+            false,
+            None,
+            |_| async { false },
+        )
+        .await;
+        assert!(blocked.is_error);
+        assert!(blocked.as_text().contains("Blocked bash: sandbox unavailable"));
+    }
+
+    // 2. CHARDX_SANDBOX=0 falls back to classic gate.
+    {
+        let _sb_guard = EnvVarGuard::set("CHARDX_SANDBOX", "0");
+        let blocked = execute_tool_with_gate(
+            "bash",
+            &json!({ "command": "echo hi" }),
+            dir.path(),
+            &env,
+            false,
+            false,
+            None,
+            |_| async { false },
+        )
+        .await;
+        assert!(blocked.is_error);
+        assert_eq!(
+            blocked.as_text(),
+            "Blocked bash: interactive confirmation required (no UI available)."
+        );
+    }
+}
+
+#[tokio::test]
+async fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+    if !bwrap_available() {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("hello.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    let env = sandbox_test_env();
+
+    let git_ok = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if git_ok {
+        for git_args in [
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "hello.txt"][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            let _ = Command::new("git").args(git_args).current_dir(dir.path()).status();
+        }
+    }
+
+    // 1. ls, cat, PI_* env propagation
+    let res = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "ls && cat hello.txt && echo model=$PI_MODEL" }),
+        dir.path(),
+        &env,
+        false,
+        false,
+        None,
+        |_| async { panic!("read-only bash must not request approval") },
+    )
+    .await;
+    assert!(!res.is_error, "{}", res.as_text());
+    let text = res.as_text();
+    assert!(text.contains("hello.txt") && text.contains("beta") && text.contains("model=qwen4-35b-a3b-compact"));
+
+    // 2. Heredoc (creates and unlinks a temp file in /tmp inside sandbox)
+    match probe_bash(&json!({ "command": "cat <<EOF\nheredoc-ok\nEOF" }), dir.path(), &env, None).await {
+        SandboxProbe::Completed(obs) => {
+            assert!(obs.is_read_only(), "unexpected writes: {:?}", obs.writes);
+            assert!(!obs.result.is_error);
+            assert_eq!(obs.result.as_text().trim(), "heredoc-ok");
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // 3. git status in fresh repo AND in workspace repo
+    if git_ok {
+        match probe_bash(&json!({ "command": "git status --short" }), dir.path(), &env, None).await {
+            SandboxProbe::Completed(obs) => {
+                assert!(obs.is_read_only(), "git status wrote: {:?}", obs.writes);
+                assert!(!obs.result.is_error);
+            }
+            other => panic!("expected Completed for git status, got {other:?}"),
+        }
+    }
+    let repo_cwd = std::env::current_dir().unwrap();
+    if repo_cwd.join(".git").exists() {
+        match probe_bash(&json!({ "command": "git status -sb" }), &repo_cwd, &env, None).await {
+            SandboxProbe::Completed(obs) => {
+                assert!(obs.is_read_only(), "repo git status wrote: {:?}", obs.writes);
+                assert!(!obs.result.is_error, "{}", obs.result.as_text());
+            }
+            other => panic!("expected Completed for repo git status, got {other:?}"),
+        }
+    }
+
+    // 4. Read-only command with non-zero exit code (grep miss) auto-allows and preserves exit code.
+    let grep_res = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "grep nonexistent_needle hello.txt" }),
+        dir.path(),
+        &env,
+        false,
+        false,
+        None,
+        |_| async { panic!("read-only non-zero bash must not request approval") },
+    )
+    .await;
+    assert!(grep_res.is_error);
+    assert!(grep_res.as_text().contains("Command exited with code 1"));
+}
+
+#[tokio::test]
+async fn writing_bash_commands_detect_exact_changes_and_leave_host_untouched() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+    if !bwrap_available() {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let canon_dir = fs::canonicalize(dir.path()).unwrap();
+    let env = sandbox_test_env();
+
+    let existing = canon_dir.join("existing.txt");
+    let to_delete = canon_dir.join("delete_me.txt");
+    let to_chmod = canon_dir.join("script.sh");
+    let move_src = canon_dir.join("a.txt");
+    let opaque_dir = canon_dir.join("rebuilt_dir");
+
+    fs::write(&existing, "original\n").unwrap();
+    fs::write(&to_delete, "bye\n").unwrap();
+    fs::write(&to_chmod, "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&to_chmod, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&move_src, "move me\n").unwrap();
+    fs::create_dir(&opaque_dir).unwrap();
+    fs::write(opaque_dir.join("inside.txt"), "old\n").unwrap();
+
+    let tmp_target = Path::new("/tmp").join(format!("chardx-sb-tmp-{}", chardx::util::rand_hex(8)));
+
+    let cases: Vec<(String, Vec<FsChange>)> = vec![
+        (
+            "echo x > new.txt".into(),
+            vec![FsChange { path: canon_dir.join("new.txt"), kind: FsChangeKind::Created }],
+        ),
+        (
+            "echo extra >> existing.txt".into(),
+            vec![FsChange { path: existing.clone(), kind: FsChangeKind::Modified }],
+        ),
+        (
+            "rm delete_me.txt".into(),
+            vec![FsChange { path: to_delete.clone(), kind: FsChangeKind::Deleted }],
+        ),
+        (
+            "chmod +x script.sh".into(),
+            vec![FsChange { path: to_chmod.clone(), kind: FsChangeKind::MetadataChanged }],
+        ),
+        (
+            "mkdir sub".into(),
+            vec![FsChange { path: canon_dir.join("sub"), kind: FsChangeKind::Created }],
+        ),
+        (
+            "mv a.txt b.txt".into(),
+            vec![
+                FsChange { path: move_src.clone(), kind: FsChangeKind::Deleted },
+                FsChange { path: canon_dir.join("b.txt"), kind: FsChangeKind::Created },
+            ],
+        ),
+        (
+            "rm -rf rebuilt_dir && mkdir rebuilt_dir".into(),
+            vec![FsChange { path: opaque_dir.clone(), kind: FsChangeKind::Modified }],
+        ),
+        (
+            format!("echo outside > {}", tmp_target.display()),
+            vec![FsChange { path: tmp_target.clone(), kind: FsChangeKind::Created }],
+        ),
+        (
+            "mkdir locked && echo secret > locked/f.txt && chmod 000 locked".into(),
+            vec![
+                FsChange { path: canon_dir.join("locked"), kind: FsChangeKind::Created },
+                FsChange { path: canon_dir.join("locked/f.txt"), kind: FsChangeKind::Created },
+            ],
+        ),
+    ];
+
+    for (cmd, expected) in cases {
+        match probe_bash(&json!({ "command": cmd }), dir.path(), &env, None).await {
+            SandboxProbe::Completed(obs) => {
+                assert!(!obs.is_read_only(), "expected writes for {cmd:?}");
+                assert_eq!(obs.writes, expected, "cmd={cmd:?}");
+            }
+            other => panic!("expected Completed for {cmd:?}, got {other:?}"),
+        }
+    }
+
+    // Host must remain 100% untouched after all 9 write probes.
+    assert!(!canon_dir.join("new.txt").exists());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "original\n");
+    assert!(to_delete.exists());
+    assert_eq!(fs::metadata(&to_chmod).unwrap().permissions().mode() & 0o777, 0o644);
+    assert!(!canon_dir.join("sub").exists());
+    assert!(move_src.exists() && !canon_dir.join("b.txt").exists());
+    assert!(opaque_dir.join("inside.txt").exists());
+    assert!(!tmp_target.exists());
+    assert!(!canon_dir.join("locked").exists());
+
+    // Headless gate blocks writing command with exact path summary.
+    let blocked = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "echo blocked > blocked.txt" }),
+        dir.path(),
+        &env,
+        false,
+        false,
+        None,
+        |_| async { panic!("must not prompt headless") },
+    )
+    .await;
+    assert!(blocked.is_error);
+    assert!(blocked.as_text().contains("Blocked bash:"));
+    assert!(blocked.as_text().contains("+ blocked.txt"));
+    assert!(!canon_dir.join("blocked.txt").exists());
+}
+
+#[tokio::test]
+async fn sandbox_abort_ro_network_and_interactive_approval() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+    if !bwrap_available() {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let env = sandbox_test_env();
+
+    // 1. RO system path write & network isolation detection
+    match probe_bash(&json!({ "command": "touch /etc/chardx_ro_probe_should_fail" }), dir.path(), &env, None).await {
+        SandboxProbe::Completed(obs) => {
+            assert!(obs.ro_write_blocked && !obs.is_read_only());
+            assert!(obs.format_summary().contains("Read-only file system"));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    match probe_bash(&json!({ "command": "exec 3<>/dev/tcp/1.1.1.1/80" }), dir.path(), &env, None).await {
+        SandboxProbe::Completed(obs) => {
+            assert!(obs.network_blocked && !obs.is_read_only());
+            assert!(obs.format_summary().contains("network access"));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // 2. Abort during probe returns aborted without prompting
+    let abort = Arc::new(AtomicBool::new(false));
+    let ab_bg = Arc::clone(&abort);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ab_bg.store(true, Ordering::Relaxed);
+    });
+    let aborted = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "sleep 10" }),
+        dir.path(),
+        &env,
+        false,
+        true,
+        Some(&abort),
+        |_| async { panic!("aborted probe must not trigger approval modal") },
+    )
+    .await;
+    assert!(aborted.is_error && aborted.as_text().contains("Command aborted"));
+
+    // 3. Interactive mode: read-only skips modal; deny leaves host untouched; approve executes on host
+    let target = dir.path().join("approved.txt");
+    let prompted = Arc::new(AtomicBool::new(false));
+    let pf = Arc::clone(&prompted);
+    let ro = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "echo no-modal-needed" }),
+        dir.path(),
+        &env,
+        false,
+        true,
+        None,
+        move |_| async move {
+            pf.store(true, Ordering::SeqCst);
+            true
+        },
+    )
+    .await;
+    assert!(!ro.is_error && ro.as_text().trim() == "no-modal-needed" && !prompted.load(Ordering::SeqCst));
+
+    let captured_prompt = Arc::new(Mutex::new(None));
+    let cp = Arc::clone(&captured_prompt);
+    let denied = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "echo hello > approved.txt" }),
+        dir.path(),
+        &env,
+        false,
+        true,
+        None,
+        move |prompt| async move {
+            *cp.lock().unwrap() = Some(prompt);
+            false
+        },
+    )
+    .await;
+    assert!(denied.is_error && denied.as_text() == "User denied bash execution." && !target.exists());
+    let prompt = captured_prompt.lock().unwrap().clone().expect("approval prompt");
+    assert_eq!(prompt.title, "Approve bash command");
+    assert!(prompt.message.contains("$ echo hello > approved.txt") && prompt.message.contains("+ approved.txt"));
+
+    let approved = execute_tool_with_gate(
+        "bash",
+        &json!({ "command": "echo hello > approved.txt" }),
+        dir.path(),
+        &env,
+        false,
+        true,
+        None,
+        |_| async { true },
+    )
+    .await;
+    assert!(!approved.is_error, "{}", approved.as_text());
+    assert_eq!(fs::read_to_string(&target).unwrap().trim(), "hello");
+}
+
+#[tokio::test]
+async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+    if !bwrap_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let forbidden_file =
+        Path::new("/tmp").join(format!("chardx-headless-blocked-{}", chardx::util::rand_hex(8)));
+
+    let mut t1 = tok.encode_data("checking via bash");
+    t1.push(tok.id_think_end());
+    t1.push(tok.id_tool_call_start());
+    t1.extend(tok.encode_data(
+        "\n<function=bash>\n<parameter=command>\necho SANDBOX_RO_OK && head -n 1 Cargo.toml\n</parameter>\n</function>\n",
+    ));
+    t1.push(tok.id_tool_call_end());
+    t1.push(tok.id_tool_call_start());
+    t1.extend(tok.encode_data(&format!(
+        "\n<function=bash>\n<parameter=command>\necho boom > {}\n</parameter>\n</function>\n",
+        forbidden_file.display()
+    )));
+    t1.push(tok.id_tool_call_end());
+    t1.push(tok.id_im_end());
+
+    let mut t2 = tok.encode_data("done");
+    t2.push(tok.id_think_end());
+    t2.extend(tok.encode_data("Sandbox check complete."));
+    t2.push(tok.id_im_end());
+
+    let eng = FakeEngine::new(tok.clone(), vec![t1, t2]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(eng.clone(), None, tok.clone(), store.clone(), HarnessConfig::default());
+    let (http, srv) = spawn_test_server(svc).await;
+
+    let args = ChatArgs {
+        url: format!("http://{}/v1", http.addr),
+        model: "qwen4-35b-a3b-compact".into(),
+        context_window: 32768,
+        max_tokens: 8192,
+        thinking: "medium".into(),
+        tools: "read,bash,edit,write".into(),
+        allow_unconfirmed_writes: false,
+        print: Some("run sandboxed bash".into()),
+        append_system_prompt: None,
+        lease_ttl_s: 60,
+        heartbeat_ms: 20000,
+    };
+
+    run_headless_print(args, "run sandboxed bash".into())
+        .await
+        .expect("headless run succeeds");
+
+    assert!(!forbidden_file.exists(), "writing bash leaked to host!");
+    let full_decoded = tok.decode(&eng.tokens(), false);
+    assert!(full_decoded.contains("SANDBOX_RO_OK"), "missing RO output");
+    assert!(full_decoded.contains("[package]"), "missing Cargo.toml output");
+    assert!(
+        full_decoded.contains("Blocked bash: Sandbox detected 1 filesystem change(s):"),
+        "missing blocked writing bash notice"
+    );
+
+    srv.abort();
+    store.close();
 }

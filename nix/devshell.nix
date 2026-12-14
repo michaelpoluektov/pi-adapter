@@ -6,7 +6,8 @@
   clippy,
   pkg-config,
   sqlite,
-  openssl,
+  bubblewrap,
+  curl,
   nixfmt,
 }:
 
@@ -19,7 +20,8 @@ mkShell {
     clippy
     pkg-config
     sqlite
-    openssl
+    bubblewrap
+    curl
     nixfmt
   ];
   CARGO_BUILD_JOBS = "2";

@@ -23,7 +23,7 @@
       packages = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs { inherit system; };
+          pkgs = nixpkgs.legacyPackages.${system};
           enginePkg = radeon-slop-engine.packages.${system}.qwen4-engine;
           chardx = pkgs.callPackage ./nix/chardx.nix {
             qwen4-engine = enginePkg;
@@ -53,7 +53,7 @@
       devShells = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs { inherit system; };
+          pkgs = nixpkgs.legacyPackages.${system};
         in
         {
           default = pkgs.callPackage ./nix/devshell.nix { };

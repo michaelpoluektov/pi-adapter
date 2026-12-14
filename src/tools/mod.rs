@@ -3,6 +3,7 @@ pub mod edit;
 pub mod gate;
 pub mod path_utils;
 pub mod read;
+pub mod sandbox;
 pub mod search;
 pub mod truncate;
 pub mod write;
@@ -129,6 +130,19 @@ pub fn tool_definitions_for(selected_tools: &[String]) -> Vec<Value> {
     out
 }
 
+async fn run_blocking_tool(
+    name: &'static str,
+    args: &Value,
+    cwd: &Path,
+    f: fn(&Value, &Path) -> ToolExecResult,
+) -> ToolExecResult {
+    let a = args.clone();
+    let c = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || f(&a, &c))
+        .await
+        .unwrap_or_else(|e| ToolExecResult::err(format!("{name} task failed: {e}")))
+}
+
 pub async fn execute_tool(
     name: &str,
     args: &Value,
@@ -137,49 +151,13 @@ pub async fn execute_tool(
     abort: Option<&Arc<AtomicBool>>,
 ) -> ToolExecResult {
     match name {
-        "read" => {
-            let a = args.clone();
-            let c = cwd.to_path_buf();
-            tokio::task::spawn_blocking(move || read::execute(&a, &c))
-                .await
-                .unwrap_or_else(|e| ToolExecResult::err(format!("read task failed: {e}")))
-        }
-        "write" => {
-            let a = args.clone();
-            let c = cwd.to_path_buf();
-            tokio::task::spawn_blocking(move || write::execute(&a, &c))
-                .await
-                .unwrap_or_else(|e| ToolExecResult::err(format!("write task failed: {e}")))
-        }
-        "edit" => {
-            let a = args.clone();
-            let c = cwd.to_path_buf();
-            tokio::task::spawn_blocking(move || edit::execute(&a, &c))
-                .await
-                .unwrap_or_else(|e| ToolExecResult::err(format!("edit task failed: {e}")))
-        }
+        "read" => run_blocking_tool("read", args, cwd, read::execute).await,
+        "write" => run_blocking_tool("write", args, cwd, write::execute).await,
+        "edit" => run_blocking_tool("edit", args, cwd, edit::execute).await,
         "bash" => bash::execute(args, cwd, session_env, abort).await,
-        "grep" => {
-            let a = args.clone();
-            let c = cwd.to_path_buf();
-            tokio::task::spawn_blocking(move || search::execute_grep(&a, &c))
-                .await
-                .unwrap_or_else(|e| ToolExecResult::err(format!("grep task failed: {e}")))
-        }
-        "find" => {
-            let a = args.clone();
-            let c = cwd.to_path_buf();
-            tokio::task::spawn_blocking(move || search::execute_find(&a, &c))
-                .await
-                .unwrap_or_else(|e| ToolExecResult::err(format!("find task failed: {e}")))
-        }
-        "ls" => {
-            let a = args.clone();
-            let c = cwd.to_path_buf();
-            tokio::task::spawn_blocking(move || search::execute_ls(&a, &c))
-                .await
-                .unwrap_or_else(|e| ToolExecResult::err(format!("ls task failed: {e}")))
-        }
+        "grep" => run_blocking_tool("grep", args, cwd, search::execute_grep).await,
+        "find" => run_blocking_tool("find", args, cwd, search::execute_find).await,
+        "ls" => run_blocking_tool("ls", args, cwd, search::execute_ls).await,
         other => ToolExecResult::err(format!("Tool {other} not found")),
     }
 }
