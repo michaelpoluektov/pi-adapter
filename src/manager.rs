@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::engine::{
-    DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, EngineLaunchConfig,
-    LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine,
+    DecodeOptions, DecodeResult, ENGINE_DEFAULT_MAX_CTX, ENGINE_DEFAULT_POOL_MIB, EngineClient,
+    EngineError, EngineInfo, EngineLaunchConfig, LoadProgressUpdate, PrefillProgress,
+    PrefillResult, SubprocessEngine,
 };
 use crate::util::{round1, round2};
 
@@ -147,20 +148,30 @@ pub fn estimate_required_mib(cfg: &EngineLaunchConfig, override_mib: u64) -> u64
     if override_mib > 0 {
         return override_mib;
     }
+    let pool_mib = cfg.pool_mib.unwrap_or(ENGINE_DEFAULT_POOL_MIB) as u64;
     let mut mib = cfg.expected_weight_bytes() / (1024 * 1024);
     if std::fs::metadata(&cfg.model_path).is_err() {
-        mib = mib.saturating_add((cfg.pool_mib as u64).saturating_sub(1536));
+        mib = mib.saturating_add(pool_mib.saturating_sub(1536));
     }
     if let Some(mtp) = &cfg.mtp_path
         && std::fs::metadata(mtp).is_err()
     {
         mib = mib.saturating_add(360);
     }
-    let kv_scale = if cfg.kv_format == "fp16" { 2.0 } else { 1.0 };
-    let ctx_scale = ((cfg.max_ctx as f64) / 32768.0).max(1.0);
+    let kv_scale = if cfg.kv_format.as_deref() == Some("fp16") {
+        2.0
+    } else {
+        1.0
+    };
+    let max_ctx = cfg.max_ctx.unwrap_or(ENGINE_DEFAULT_MAX_CTX);
+    let ctx_scale = ((max_ctx as f64) / 32768.0).max(1.0);
     let overhead_mib = (2700.0 + 600.0 * kv_scale * ctx_scale) as u64;
-    mib.saturating_add(overhead_mib)
-        .clamp(256, (cfg.pool_mib as u64).saturating_add(512))
+    let cap = if pool_mib > 0 {
+        pool_mib.saturating_add(512)
+    } else {
+        u64::MAX
+    };
+    mib.saturating_add(overhead_mib).clamp(256, cap)
 }
 
 pub type EngineFactory = Arc<
@@ -261,10 +272,11 @@ impl EngineManager {
 
         let required_ram_mib = estimate_required_mib(&launch_cfg, opts.required_ram_mib);
         let model_fingerprint = launch_cfg.fingerprint();
+        let default_max_ctx = launch_cfg.max_ctx.unwrap_or(ENGINE_DEFAULT_MAX_CTX);
         let static_info = EngineInfo {
-            max_ctx: launch_cfg.max_ctx,
+            max_ctx: default_max_ctx,
             kv_pages: 0,
-            spec: if launch_cfg.mtp_path.is_some() && launch_cfg.spec > 0 {
+            spec: if launch_cfg.mtp_path.is_some() {
                 "mtp".to_string()
             } else {
                 "off".to_string()
@@ -279,7 +291,7 @@ impl EngineManager {
         };
 
         let (progress_tx, _) = watch::channel(LoadProgressSnapshot::default());
-        let metrics = LiveMetricsSnapshot::idle(launch_cfg.max_ctx);
+        let metrics = LiveMetricsSnapshot::idle(default_max_ctx);
         let watchdog_stop = Arc::new(WatchdogStop {
             stopped: Mutex::new(false),
             cv: Condvar::new(),

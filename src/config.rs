@@ -175,13 +175,13 @@ pub struct DaemonArgs {
     #[arg(long = "ple-gguf")]
     pub ple_gguf: Option<PathBuf>,
 
-    /// I/O mode for PLE table
-    #[arg(long = "ple-io", default_value = "direct", value_parser = ["auto", "direct", "ram", "mmap"])]
-    pub ple_io: String,
+    /// Override I/O mode for PLE table (omit to use engine default)
+    #[arg(long = "ple-io", value_parser = ["auto", "direct", "ram", "mmap"])]
+    pub ple_io: Option<String>,
 
-    /// Storage mode for embed_tokens
-    #[arg(long = "embed-io", default_value = "disk", value_parser = ["auto", "disk", "host", "gpu"])]
-    pub embed_io: String,
+    /// Override storage mode for embed_tokens (omit to use engine default)
+    #[arg(long = "embed-io", value_parser = ["auto", "disk", "host", "gpu"])]
+    pub embed_io: Option<String>,
 
     /// Path to MTP drafter .strata checkpoint
     #[arg(long)]
@@ -191,37 +191,49 @@ pub struct DaemonArgs {
     #[arg(long)]
     pub vision: Option<PathBuf>,
 
-    /// StaticPool memory cap in MiB
-    #[arg(long = "pool-mib", default_value_t = 18432)]
-    pub pool_mib: usize,
+    /// Override StaticPool memory cap in MiB (omit to use engine default)
+    #[arg(long = "pool-mib")]
+    pub pool_mib: Option<usize>,
 
-    /// KV cache quantization format
-    #[arg(long, default_value = "int8", value_parser = ["fp16", "int8", "fp8", "k8v4", "q4_0"])]
-    pub kv: String,
+    /// Override KV cache quantization format (omit to use engine default)
+    #[arg(long, value_parser = ["fp16", "int8", "fp8", "k8v4", "q4_0"])]
+    pub kv: Option<String>,
 
-    /// Max context window tokens
-    #[arg(long = "max-ctx", default_value_t = 32768)]
-    pub max_ctx: usize,
+    /// Override max context window tokens (omit to use engine default)
+    #[arg(long = "max-ctx")]
+    pub max_ctx: Option<usize>,
 
-    /// Prefill chunk size
-    #[arg(long, default_value_t = 1024)]
-    pub chunk: usize,
+    /// Override prefill chunk size (omit to use engine default)
+    #[arg(long)]
+    pub chunk: Option<usize>,
 
-    /// MTP draft depth
-    #[arg(long, default_value_t = 3)]
-    pub spec: usize,
+    /// Override suffix lookup min match (0 disables; omit to use engine default)
+    #[arg(long)]
+    pub lookup: Option<usize>,
 
-    /// MTP cumulative confidence gate threshold (0 = ungated)
-    #[arg(long = "mtp-conf", default_value_t = 0.50)]
-    pub mtp_conf: f64,
+    /// Enable branching tree MTP speculative verification (omit to use engine default)
+    #[arg(long = "mtp-tree", conflicts_with = "no_mtp_tree")]
+    pub mtp_tree: bool,
 
-    /// Suffix lookup min match
-    #[arg(long, default_value_t = 4)]
-    pub lookup: usize,
+    /// Disable branching tree MTP speculative verification (omit to use engine default)
+    #[arg(long = "no-mtp-tree", conflicts_with = "mtp_tree")]
+    pub no_mtp_tree: bool,
 
-    /// Maximum verify window for suffix-lookup hits
-    #[arg(long = "lookup-max-t", default_value_t = 8)]
-    pub lookup_max_t: usize,
+    /// Override maximum dynamic MTP verify window size (2..=16; omit to use engine default)
+    #[arg(long = "mtp-max-n", value_parser = clap::value_parser!(u16).range(2..=16))]
+    pub mtp_max_n: Option<u16>,
+
+    /// Override dynamic MTP expert cost model tier (omit to use engine default)
+    #[arg(long = "mtp-expert-model", value_parser = ["auto", "tierc", "tierb", "tiera", "uniform"])]
+    pub mtp_expert_model: Option<String>,
+
+    /// Enable opt-in Section 2 MTP screen head (omit to use engine default)
+    #[arg(long = "mtp-screen", conflicts_with = "no_mtp_screen")]
+    pub mtp_screen: bool,
+
+    /// Disable Section 2 MTP screen head (omit to use engine default)
+    #[arg(long = "no-mtp-screen", conflicts_with = "mtp_screen")]
+    pub no_mtp_screen: bool,
 
     /// Model ID advertised by /v1/models
     #[arg(long = "model-id", default_value = "qwen4-35b-a3b-compact")]
@@ -274,6 +286,28 @@ pub struct DaemonArgs {
     /// Log level (ERROR, WARN, INFO, DEBUG)
     #[arg(long = "log-level", default_value = "INFO")]
     pub log_level: String,
+}
+
+impl DaemonArgs {
+    pub fn mtp_tree_override(&self) -> Option<bool> {
+        if self.mtp_tree {
+            Some(true)
+        } else if self.no_mtp_tree {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn mtp_screen_override(&self) -> Option<bool> {
+        if self.mtp_screen {
+            Some(true)
+        } else if self.no_mtp_screen {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Args)]

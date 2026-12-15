@@ -153,69 +153,107 @@ pub trait EngineClient: Send + Sync {
     fn close(&self);
 }
 
+/// Engine built-in defaults mirrored only for pre-spawn RAM estimation,
+/// cache fingerprinting, and lazy status metadata prior to `READY`.
+/// None of these values are passed on the CLI unless explicitly overridden.
+pub const ENGINE_DEFAULT_POOL_MIB: usize = 18432;
+pub const ENGINE_DEFAULT_MAX_CTX: usize = 32768;
+pub const ENGINE_DEFAULT_KV_FORMAT: &str = "int8";
+
 #[derive(Debug, Clone)]
 pub struct EngineLaunchConfig {
     pub engine_bin: String,
     pub model_path: PathBuf,
     pub ple_path: Option<PathBuf>,
-    pub ple_io: String,
-    pub embed_io: String,
+    pub ple_io: Option<String>,
+    pub embed_io: Option<String>,
     pub mtp_path: Option<PathBuf>,
     pub vision_path: Option<PathBuf>,
-    pub pool_mib: usize,
-    pub kv_format: String,
-    pub max_ctx: usize,
-    pub chunk: usize,
-    pub spec: usize,
-    pub mtp_conf: f64,
-    pub lookup: usize,
-    pub lookup_max_t: usize,
+    pub pool_mib: Option<usize>,
+    pub kv_format: Option<String>,
+    pub max_ctx: Option<usize>,
+    pub chunk: Option<usize>,
+    pub lookup: Option<usize>,
+    pub mtp_tree: Option<bool>,
+    pub mtp_max_n: Option<usize>,
+    pub mtp_expert_model: Option<String>,
+    pub mtp_screen: Option<bool>,
     pub extra_args: Vec<String>,
     pub env: HashMap<String, String>,
 }
 
 impl EngineLaunchConfig {
+    pub fn new(engine_bin: impl Into<String>, model_path: impl Into<PathBuf>) -> Self {
+        Self {
+            engine_bin: engine_bin.into(),
+            model_path: model_path.into(),
+            ple_path: None,
+            ple_io: None,
+            embed_io: None,
+            mtp_path: None,
+            vision_path: None,
+            pool_mib: None,
+            kv_format: None,
+            max_ctx: None,
+            chunk: None,
+            lookup: None,
+            mtp_tree: None,
+            mtp_max_n: None,
+            mtp_expert_model: None,
+            mtp_screen: None,
+            extra_args: Vec::new(),
+            env: HashMap::new(),
+        }
+    }
+
     pub fn build_argv(&self) -> Vec<String> {
         let mut cmd = vec![
             self.engine_bin.clone(),
             "--model".to_string(),
             self.model_path.to_string_lossy().into_owned(),
             "--serve".to_string(),
-            "--pool-mib".to_string(),
-            self.pool_mib.to_string(),
-            "--kv".to_string(),
-            self.kv_format.clone(),
-            "--max-ctx".to_string(),
-            self.max_ctx.to_string(),
-            "--chunk".to_string(),
-            self.chunk.to_string(),
-            "--embed-io".to_string(),
-            self.embed_io.clone(),
         ];
+        if let Some(pool_mib) = self.pool_mib {
+            cmd.extend(["--pool-mib".to_string(), pool_mib.to_string()]);
+        }
+        if let Some(kv) = &self.kv_format {
+            cmd.extend(["--kv".to_string(), kv.clone()]);
+        }
+        if let Some(max_ctx) = self.max_ctx {
+            cmd.extend(["--max-ctx".to_string(), max_ctx.to_string()]);
+        }
+        if let Some(chunk) = self.chunk {
+            cmd.extend(["--chunk".to_string(), chunk.to_string()]);
+        }
+        if let Some(embed_io) = &self.embed_io {
+            cmd.extend(["--embed-io".to_string(), embed_io.clone()]);
+        }
         if let Some(ple) = &self.ple_path {
             cmd.extend([
                 "--ple-gguf".to_string(),
                 ple.to_string_lossy().into_owned(),
-                "--ple-io".to_string(),
-                self.ple_io.clone(),
             ]);
+            if let Some(ple_io) = &self.ple_io {
+                cmd.extend(["--ple-io".to_string(), ple_io.clone()]);
+            }
         }
         if let Some(mtp) = &self.mtp_path {
             cmd.extend(["--mtp".to_string(), mtp.to_string_lossy().into_owned()]);
-            if self.spec > 0 {
-                cmd.extend([
-                    "--spec".to_string(),
-                    self.spec.to_string(),
-                    "--mtp-conf".to_string(),
-                    format!("{:.2}", self.mtp_conf.clamp(0.0, 1.0)),
-                ]);
+            if let Some(tree) = self.mtp_tree {
+                cmd.push(if tree { "--mtp-tree" } else { "--no-mtp-tree" }.to_string());
+            }
+            if let Some(max_n) = self.mtp_max_n {
+                cmd.extend(["--mtp-max-n".to_string(), max_n.to_string()]);
+            }
+            if let Some(em) = &self.mtp_expert_model {
+                cmd.extend(["--mtp-expert-model".to_string(), em.clone()]);
+            }
+            if let Some(screen) = self.mtp_screen {
+                cmd.push(if screen { "--mtp-screen" } else { "--no-mtp-screen" }.to_string());
             }
         }
-        if self.lookup > 0 {
-            cmd.extend(["--lookup".to_string(), self.lookup.to_string()]);
-            if self.lookup_max_t > 0 {
-                cmd.extend(["--lookup-max-t".to_string(), self.lookup_max_t.to_string()]);
-            }
+        if let Some(lookup) = self.lookup {
+            cmd.extend(["--lookup".to_string(), lookup.to_string()]);
         }
         if let Some(vision) = &self.vision_path {
             cmd.extend([
@@ -231,7 +269,10 @@ impl EngineLaunchConfig {
         let mut total = 0u64;
         if let Ok(meta) = std::fs::metadata(&self.model_path) {
             let mut mbytes = meta.len();
-            if self.embed_io == "disk" {
+            let embed_on_disk =
+                matches!(self.embed_io.as_deref(), None | Some("auto") | Some("disk"))
+                    && self.pool_mib != Some(0);
+            if embed_on_disk {
                 mbytes = mbytes.saturating_sub(920 * 1024 * 1024);
             }
             total = total.saturating_add(mbytes);
@@ -247,7 +288,12 @@ impl EngineLaunchConfig {
     /// Stable 16-hex-char fingerprint invalidating disk KV/GDN cache if model or KV format changes.
     pub fn fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(self.kv_format.as_bytes());
+        h.update(
+            self.kv_format
+                .as_deref()
+                .unwrap_or(ENGINE_DEFAULT_KV_FORMAT)
+                .as_bytes(),
+        );
         if let Some(name) = self.model_path.file_name().and_then(|s| s.to_str()) {
             h.update(name.as_bytes());
         }
@@ -469,7 +515,7 @@ impl SubprocessEngine {
 
         let mut engine = Self {
             info: EngineInfo {
-                max_ctx: cfg.max_ctx,
+                max_ctx: cfg.max_ctx.unwrap_or(ENGINE_DEFAULT_MAX_CTX),
                 ..EngineInfo::default()
             },
             model_fingerprint: cfg.fingerprint(),
@@ -903,30 +949,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_argv_includes_mtp_conf_and_lookup_max_t() {
-        let cfg = EngineLaunchConfig {
-            engine_bin: "qwen4-engine".to_string(),
-            model_path: PathBuf::from("/m.strata"),
-            ple_path: None,
-            ple_io: "direct".to_string(),
-            embed_io: "disk".to_string(),
-            mtp_path: Some(PathBuf::from("/mtp.strata")),
-            vision_path: None,
-            pool_mib: 18432,
-            kv_format: "int8".to_string(),
-            max_ctx: 32768,
-            chunk: 1024,
-            spec: 3,
-            mtp_conf: 0.50,
-            lookup: 4,
-            lookup_max_t: 8,
-            extra_args: vec![],
-            env: HashMap::new(),
-        };
+    fn build_argv_defaults_delegate_tuning_to_engine() {
+        let mut cfg = EngineLaunchConfig::new("qwen4-engine", "/m.strata");
+        cfg.ple_path = Some(PathBuf::from("/ple.gguf"));
+        cfg.mtp_path = Some(PathBuf::from("/mtp.strata"));
+        cfg.vision_path = Some(PathBuf::from("/vision.strata"));
         let argv = cfg.build_argv();
-        assert!(argv.windows(2).any(|w| w == ["--spec", "3"]));
-        assert!(argv.windows(2).any(|w| w == ["--mtp-conf", "0.50"]));
-        assert!(argv.windows(2).any(|w| w == ["--lookup", "4"]));
-        assert!(argv.windows(2).any(|w| w == ["--lookup-max-t", "8"]));
+        assert_eq!(
+            argv,
+            vec![
+                "qwen4-engine",
+                "--model",
+                "/m.strata",
+                "--serve",
+                "--ple-gguf",
+                "/ple.gguf",
+                "--mtp",
+                "/mtp.strata",
+                "--vision",
+                "/vision.strata",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_argv_forwards_explicit_overrides() {
+        let mut cfg = EngineLaunchConfig::new("qwen4-engine", "/m.strata");
+        cfg.ple_path = Some(PathBuf::from("/ple.gguf"));
+        cfg.ple_io = Some("ram".to_string());
+        cfg.embed_io = Some("host".to_string());
+        cfg.mtp_path = Some(PathBuf::from("/mtp.strata"));
+        cfg.pool_mib = Some(24576);
+        cfg.kv_format = Some("fp16".to_string());
+        cfg.max_ctx = Some(16384);
+        cfg.chunk = Some(512);
+        cfg.lookup = Some(0);
+        cfg.mtp_tree = Some(true);
+        cfg.mtp_max_n = Some(12);
+        cfg.mtp_expert_model = Some("tierb".to_string());
+        cfg.mtp_screen = Some(false);
+        let argv = cfg.build_argv();
+        assert!(argv.windows(2).any(|w| w == ["--pool-mib", "24576"]));
+        assert!(argv.windows(2).any(|w| w == ["--kv", "fp16"]));
+        assert!(argv.windows(2).any(|w| w == ["--max-ctx", "16384"]));
+        assert!(argv.windows(2).any(|w| w == ["--chunk", "512"]));
+        assert!(argv.windows(2).any(|w| w == ["--embed-io", "host"]));
+        assert!(argv.windows(2).any(|w| w == ["--ple-io", "ram"]));
+        assert!(argv.windows(2).any(|w| w == ["--lookup", "0"]));
+        assert!(argv.iter().any(|a| a == "--mtp-tree"));
+        assert!(argv.windows(2).any(|w| w == ["--mtp-max-n", "12"]));
+        assert!(argv.windows(2).any(|w| w == ["--mtp-expert-model", "tierb"]));
+        assert!(argv.iter().any(|a| a == "--no-mtp-screen"));
     }
 }

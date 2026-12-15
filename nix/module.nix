@@ -34,16 +34,6 @@ let
     cfg.modelPath
     "--tokenizer"
     cfg.tokenizerPath
-    "--pool-mib"
-    (toString cfg.poolMib)
-    "--kv"
-    cfg.kvFormat
-    "--max-ctx"
-    (toString cfg.maxContext)
-    "--chunk"
-    (toString cfg.chunkSize)
-    "--embed-io"
-    cfg.embedIo
     "--model-id"
     cfg.modelId
     "--default-effort"
@@ -68,34 +58,60 @@ let
   ++ lib.optionals cfg.eagerLoad [
     "--eager-load"
   ]
-  ++ lib.optionals (cfg.plePath != null) [
-    "--ple-gguf"
-    cfg.plePath
-    "--ple-io"
-    cfg.pleIo
+  ++ lib.optionals (cfg.poolMib != null) [
+    "--pool-mib"
+    (toString cfg.poolMib)
   ]
+  ++ lib.optionals (cfg.kvFormat != null) [
+    "--kv"
+    cfg.kvFormat
+  ]
+  ++ lib.optionals (cfg.maxContext != null) [
+    "--max-ctx"
+    (toString cfg.maxContext)
+  ]
+  ++ lib.optionals (cfg.chunkSize != null) [
+    "--chunk"
+    (toString cfg.chunkSize)
+  ]
+  ++ lib.optionals (cfg.embedIo != null) [
+    "--embed-io"
+    cfg.embedIo
+  ]
+  ++ lib.optionals (cfg.plePath != null) (
+    [
+      "--ple-gguf"
+      cfg.plePath
+    ]
+    ++ lib.optionals (cfg.pleIo != null) [
+      "--ple-io"
+      cfg.pleIo
+    ]
+  )
   ++ lib.optionals (cfg.mtpPath != null) (
     [
       "--mtp"
       cfg.mtpPath
     ]
-    ++ lib.optionals (cfg.spec > 0) [
-      "--spec"
-      (toString cfg.spec)
-      "--mtp-conf"
-      (toString cfg.mtpConf)
+    ++ lib.optionals (cfg.mtpTree != null) [
+      (if cfg.mtpTree then "--mtp-tree" else "--no-mtp-tree")
+    ]
+    ++ lib.optionals (cfg.mtpMaxN != null) [
+      "--mtp-max-n"
+      (toString cfg.mtpMaxN)
+    ]
+    ++ lib.optionals (cfg.mtpExpertModel != null) [
+      "--mtp-expert-model"
+      cfg.mtpExpertModel
+    ]
+    ++ lib.optionals (cfg.mtpScreen != null) [
+      (if cfg.mtpScreen then "--mtp-screen" else "--no-mtp-screen")
     ]
   )
-  ++ lib.optionals (cfg.lookup > 0) (
-    [
-      "--lookup"
-      (toString cfg.lookup)
-    ]
-    ++ lib.optionals (cfg.lookupMaxT > 0) [
-      "--lookup-max-t"
-      (toString cfg.lookupMaxT)
-    ]
-  )
+  ++ lib.optionals (cfg.lookup != null) [
+    "--lookup"
+    (toString cfg.lookup)
+  ]
   ++ lib.optionals (cfg.visionPath != null) [
     "--vision"
     cfg.visionPath
@@ -187,25 +203,29 @@ in
     };
 
     pleIo = lib.mkOption {
-      type = lib.types.enum [
-        "auto"
-        "direct"
-        "ram"
-        "mmap"
-      ];
-      default = "direct";
-      description = "I/O mode for the PLE table.";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "direct"
+          "ram"
+          "mmap"
+        ]
+      );
+      default = null;
+      description = "Optional I/O mode override for the PLE table (`--ple-io`); `null` uses the engine default.";
     };
 
     embedIo = lib.mkOption {
-      type = lib.types.enum [
-        "auto"
-        "disk"
-        "host"
-        "gpu"
-      ];
-      default = "disk";
-      description = "Storage mode for `embed_tokens`.";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "disk"
+          "host"
+          "gpu"
+        ]
+      );
+      default = null;
+      description = "Optional storage mode override for `embed_tokens` (`--embed-io`); `null` uses the engine default.";
     };
 
     mtpPath = lib.mkOption {
@@ -240,57 +260,76 @@ in
     };
 
     poolMib = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 18432;
-      description = "Hard-bounded StaticPool memory cap in MiB (`--pool-mib`). Defaults to 18 GiB.";
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      example = 18432;
+      description = "Optional StaticPool memory cap override in MiB (`--pool-mib`); `null` uses the engine default.";
     };
 
     kvFormat = lib.mkOption {
-      type = lib.types.enum [
-        "fp16"
-        "int8"
-        "fp8"
-        "k8v4"
-        "q4_0"
-      ];
-      default = "int8";
-      description = "KV cache quantization format.";
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "fp16"
+          "int8"
+          "fp8"
+          "k8v4"
+          "q4_0"
+        ]
+      );
+      default = null;
+      description = "Optional KV cache quantization format override (`--kv`); `null` uses the engine default.";
     };
 
     maxContext = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 32768;
-      description = "Maximum context window in tokens (`--max-ctx`).";
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 32768;
+      description = "Optional maximum context window override in tokens (`--max-ctx`); `null` uses the engine default.";
     };
 
     chunkSize = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 1024;
-      description = "Prefill chunk size in tokens (`--chunk`).";
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 1024;
+      description = "Optional prefill chunk size override in tokens (`--chunk`); `null` uses the engine default.";
     };
 
-    spec = lib.mkOption {
-      type = lib.types.ints.between 0 8;
-      default = 3;
-      description = "MTP speculative draft depth (`--spec`).";
+    mtpTree = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = "Optional branching tree MTP speculative verification override (`--mtp-tree` / `--no-mtp-tree`); `null` uses the engine default.";
     };
 
-    mtpConf = lib.mkOption {
-      type = lib.types.numbers.between 0 1;
-      default = 0.5;
-      description = "MTP cumulative confidence gate threshold (`--mtp-conf`); 0 disables gating.";
+    mtpMaxN = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 2 16);
+      default = null;
+      description = "Optional maximum dynamic MTP verify window override (`--mtp-max-n`); `null` uses the engine default.";
+    };
+
+    mtpExpertModel = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "tierc"
+          "tierb"
+          "tiera"
+          "uniform"
+        ]
+      );
+      default = null;
+      description = "Optional dynamic MTP expert cost model tier override (`--mtp-expert-model`); `null` uses the engine default.";
+    };
+
+    mtpScreen = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = "Optional Section 2 MTP screen head override (`--mtp-screen` / `--no-mtp-screen`); `null` uses the engine default.";
     };
 
     lookup = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 4;
-      description = "Suffix-lookup minimum match length (`--lookup`).";
-    };
-
-    lookupMaxT = lib.mkOption {
-      type = lib.types.ints.between 0 16;
-      default = 8;
-      description = "Maximum verify window for suffix-lookup hits (`--lookup-max-t`).";
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = "Optional suffix-lookup minimum match length override (`--lookup`; `0` disables); `null` uses the engine default.";
     };
 
     cacheDir = lib.mkOption {

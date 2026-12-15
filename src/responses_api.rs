@@ -98,7 +98,7 @@ impl Default for HarnessConfig {
             default_top_p: 0.95,
             default_top_k: 20,
             default_min_p: 0.0,
-            default_spec: 1,
+            default_spec: -1,
         }
     }
 }

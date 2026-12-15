@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -671,25 +671,8 @@ async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
         ])
     });
 
-    let cfg = EngineLaunchConfig {
-        engine_bin: "fake".to_string(),
-        model_path: PathBuf::from("/nonexistent/model.strata"),
-        ple_path: None,
-        ple_io: "direct".to_string(),
-        embed_io: "disk".to_string(),
-        mtp_path: None,
-        vision_path: None,
-        pool_mib: 18432,
-        kv_format: "int8".to_string(),
-        max_ctx: 8192,
-        chunk: 1024,
-        spec: 3,
-        mtp_conf: 0.50,
-        lookup: 4,
-        lookup_max_t: 8,
-        extra_args: vec![],
-        env: HashMap::new(),
-    };
+    let mut cfg = EngineLaunchConfig::new("fake", "/nonexistent/model.strata");
+    cfg.max_ctx = Some(8192);
 
     let mgr = EngineManager::new(
         cfg,
@@ -862,25 +845,12 @@ done
     perms.set_mode(0o755);
     std::fs::set_permissions(&script_path, perms).unwrap();
 
-    let cfg = EngineLaunchConfig {
-        engine_bin: script_path.to_string_lossy().into_owned(),
-        model_path: tmp.path().join("dummy.strata"),
-        ple_path: None,
-        ple_io: "direct".into(),
-        embed_io: "disk".into(),
-        mtp_path: None,
-        vision_path: None,
-        pool_mib: 18432,
-        kv_format: "int8".into(),
-        max_ctx: 4096,
-        chunk: 512,
-        spec: 3,
-        mtp_conf: 0.50,
-        lookup: 4,
-        lookup_max_t: 8,
-        extra_args: vec![],
-        env: HashMap::new(),
-    };
+    let mut cfg = EngineLaunchConfig::new(
+        script_path.to_string_lossy().into_owned(),
+        tmp.path().join("dummy.strata"),
+    );
+    cfg.max_ctx = Some(4096);
+    cfg.chunk = Some(512);
 
     let stages = Arc::new(Mutex::new(Vec::<(String, u64, u64, bool)>::new()));
     let st_cb = Arc::clone(&stages);
@@ -2150,25 +2120,8 @@ async fn warmup_skips_cleanly_when_engine_not_loaded() {
     let sp_c = Arc::clone(&spawns);
     let tok_c = tok.clone();
 
-    let cfg = EngineLaunchConfig {
-        engine_bin: "mock".into(),
-        model_path: PathBuf::from("/nonexistent/m.strata"),
-        ple_path: None,
-        ple_io: "direct".into(),
-        embed_io: "disk".into(),
-        mtp_path: None,
-        vision_path: None,
-        pool_mib: 18432,
-        kv_format: "int8".into(),
-        max_ctx: 8192,
-        chunk: 1024,
-        spec: 3,
-        mtp_conf: 0.50,
-        lookup: 4,
-        lookup_max_t: 8,
-        extra_args: vec![],
-        env: HashMap::new(),
-    };
+    let mut cfg = EngineLaunchConfig::new("mock", "/nonexistent/m.strata");
+    cfg.max_ctx = Some(8192);
     let mgr = EngineManager::new(
         cfg,
         EngineManagerOptions {
@@ -2411,4 +2364,33 @@ fn prefix_cache_respects_lru_disk_quota_and_cli_parses_resume() {
     }
     let cli_id = Cli::try_parse_from(["chardx", "resume", "a1b2c3d4"]).unwrap();
     assert!(matches!(cli_id.command, Some(Commands::Resume(r)) if r.session.as_deref() == Some("a1b2c3d4")));
+
+    // Daemon CLI omits engine-dictated defaults unless overridden and rejects legacy static MTP flags
+    let d_cli = Cli::try_parse_from([
+        "chardx",
+        "daemon",
+        "--model",
+        "/m.strata",
+        "--tokenizer",
+        "/tok.json",
+        "--mtp",
+        "/mtp.strata",
+    ])
+    .unwrap();
+    match d_cli.command {
+        Some(Commands::Daemon(d)) => {
+            assert!(d.ple_io.is_none() && d.embed_io.is_none() && d.pool_mib.is_none());
+            assert!(d.kv.is_none() && d.max_ctx.is_none() && d.chunk.is_none());
+            assert!(d.lookup.is_none() && d.mtp_tree_override().is_none() && d.mtp_max_n.is_none());
+            assert!(d.mtp_expert_model.is_none() && d.mtp_screen_override().is_none());
+        }
+        other => panic!("expected Commands::Daemon, got {other:?}"),
+    }
+    for legacy in [
+        ["chardx", "daemon", "--model", "/m", "--tokenizer", "/t", "--spec", "3"],
+        ["chardx", "daemon", "--model", "/m", "--tokenizer", "/t", "--mtp-conf", "0.50"],
+        ["chardx", "daemon", "--model", "/m", "--tokenizer", "/t", "--lookup-max-t", "8"],
+    ] {
+        assert!(Cli::try_parse_from(legacy).is_err(), "legacy flag should be rejected: {legacy:?}");
+    }
 }

@@ -46,13 +46,10 @@ services.qwen4-harness = {
   mtpPath = "/home/michael/.local/share/qwen4/Qwen4-35B-A3B-MTP.strata";
   visionPath = "/home/michael/.local/share/qwen4/Qwen4-35B-A3B-Vision.strata";
 
-  poolMib = 18432;
-  maxContext = 32768;
+  # Engine runtime parameters (poolMib, kvFormat, maxContext, chunkSize, pleIo, embedIo,
+  # lookup, mtpTree, mtpMaxN, mtpExpertModel, mtpScreen) default to null so qwen4-engine
+  # dictates its own optimal defaults unless explicitly overridden.
   maxToolOutputTokens = 2048;
-  spec = 3;
-  mtpConf = 0.50;
-  lookup = 4;
-  lookupMaxT = 8;
   cacheMaxGib = 16;
 };
 

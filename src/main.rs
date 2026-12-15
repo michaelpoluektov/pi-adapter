@@ -75,6 +75,8 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     };
     info!("Tokenizer ready (backend={})", tok.backend_name());
 
+    let mtp_tree = args.mtp_tree_override();
+    let mtp_screen = args.mtp_screen_override();
     let eng_cfg = EngineLaunchConfig {
         engine_bin: args.engine,
         model_path: args.model,
@@ -87,10 +89,11 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         kv_format: args.kv,
         max_ctx: args.max_ctx,
         chunk: args.chunk,
-        spec: args.spec,
-        mtp_conf: args.mtp_conf,
         lookup: args.lookup,
-        lookup_max_t: args.lookup_max_t,
+        mtp_tree,
+        mtp_max_n: args.mtp_max_n.map(usize::from),
+        mtp_expert_model: args.mtp_expert_model,
+        mtp_screen,
         extra_args: args.extra_engine_arg,
         env: HashMap::new(),
     };
@@ -130,11 +133,7 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         model_id: args.model_id,
         default_effort: args.default_effort,
         max_tool_output_tokens: args.max_tool_output_tokens,
-        default_spec: if args.mtp.is_some() && args.spec > 0 {
-            1
-        } else {
-            0
-        },
+        default_spec: -1,
         ..HarnessConfig::default()
     };
 
