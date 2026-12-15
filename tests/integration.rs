@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use clap::Parser;
 use http::{Method, Request, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -19,23 +20,25 @@ use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
-use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient};
-use chardx::config::ChatArgs;
+use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient, ResponseStreamEvent};
+use chardx::config::{ChatArgs, Cli, Commands};
 use chardx::engine::{
     DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, EngineLaunchConfig,
     LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine,
 };
 use chardx::manager::{EngineManager, EngineManagerOptions, LoadProgressSnapshot, MemoryCheck};
+use chardx::qwen4_format::{TempImageFiles, encode_system_prefix};
 use chardx::responses_api::{HarnessConfig, ResponsesService};
 use chardx::server::build_router;
-use chardx::state_store::{CommitParams, StateStore, StoreError};
+use chardx::state_store::{CommitParams, StateStore, StoreError, hash_prefix_tokens};
 use chardx::tokenizer::Qwen4Tokenizer;
 use chardx::tools::gate::{describe_tool_call, execute_tool_with_gate};
 use chardx::tools::sandbox::{
     FsChange, FsChangeKind, SandboxProbe, bwrap_available, probe_bash,
 };
 use chardx::tools::{SessionToolEnv, execute_tool};
-use chardx::tui::session::{NoticeLevel, SessionEntry};
+use chardx::tui::session::{NoticeLevel, SessionEntry, SessionState};
+use chardx::tui::session_store::{list_sessions, load_session, save_session};
 use chardx::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
 use chardx::tui::{HELP_TEXT, run_headless_print};
 
@@ -67,6 +70,14 @@ struct FakeEngine {
 
 impl FakeEngine {
     fn new(tok: Qwen4Tokenizer, scripts: Vec<Vec<u32>>) -> Arc<Self> {
+        Self::new_with_fingerprint(tok, "fakehash01234567", scripts)
+    }
+
+    fn new_with_fingerprint(
+        tok: Qwen4Tokenizer,
+        fingerprint: &str,
+        scripts: Vec<Vec<u32>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tok,
             info: EngineInfo {
@@ -76,7 +87,7 @@ impl FakeEngine {
                 images: true,
                 model: "fake".to_string(),
             },
-            fingerprint: "fakehash01234567".to_string(),
+            fingerprint: fingerprint.to_string(),
             state: Mutex::new(FakeState {
                 pos: 0,
                 tokens: Vec::new(),
@@ -1911,4 +1922,493 @@ async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash()
 
     srv.abort();
     store.close();
+}
+
+// ---------------------------------------------------------------------------
+// System-prompt/tools KV+GDN prefix cache & chardx resume tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let eng = FakeEngine::new_with_fingerprint(tok.clone(), "model_fp_v1", vec![]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(
+        eng.clone(),
+        None,
+        tok.clone(),
+        store.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".into(),
+            ..HarnessConfig::default()
+        },
+    );
+    let (http, srv) = spawn_test_server(svc).await;
+
+    let tools = json!([
+        {"type": "function", "name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+    ]);
+    let sys_prompt = "You are a coding assistant in /workspace/project.";
+
+    let mut temps = TempImageFiles::default();
+    let (expected_prefix_ids, _) = encode_system_prefix(
+        &tok,
+        None,
+        Some(&json!([{"role": "developer", "content": sys_prompt}])),
+        tools.as_array().map(Vec::as_slice),
+        "high",
+        &mut temps,
+    )
+    .unwrap();
+    let expected_hash = hash_prefix_tokens(&expected_prefix_ids);
+    let expected_prefix_len = expected_prefix_ids.len();
+    assert!(expected_prefix_len > 100);
+
+    // 1. Fresh session 1 -> Turn 1 is prefix MISS (cached_tokens == 0), saves prefixes/<hash>.{kv,gdn}
+    eng.clear_ops();
+    let (st, s1_t1) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "input": [
+                    {"role": "developer", "content": sys_prompt},
+                    {"role": "user", "content": "First question"}
+                ],
+                "tools": tools,
+                "reasoning": {"effort": "high"}
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(s1_t1["usage"]["input_tokens_details"]["cached_tokens"], 0);
+    let prefix_kv = tmp.path().join("prefixes").join(format!("{expected_hash}.kv"));
+    let prefix_gdn = tmp.path().join("prefixes").join(format!("{expected_hash}.gdn"));
+    assert!(prefix_kv.exists() && prefix_gdn.exists());
+    let prefix_kv_bytes_before = fs::read(&prefix_kv).unwrap();
+    let prefix_gdn_bytes_before = fs::read(&prefix_gdn).unwrap();
+
+    // 2. Fresh session 2 (same system prompt + tools + effort, different user message) -> prefix HIT!
+    eng.clear_ops();
+    let (st, s2_t1) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "input": [
+                    {"role": "developer", "content": sys_prompt},
+                    {"role": "user", "content": "Short ping"}
+                ],
+                "tools": tools,
+                "reasoning": {"effort": "high"}
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let s2_t1_id = s2_t1["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        s2_t1["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
+        Some(expected_prefix_len as u64)
+    );
+    let ops = eng.ops();
+    assert!(ops.iter().any(|op| matches!(op, FakeOp::KvLoad(n, _) if n.contains(&expected_hash))));
+    assert!(ops.iter().any(|op| matches!(op, FakeOp::GdnLoad(n, _) if n.contains(&expected_hash))));
+    let prefills: Vec<usize> = ops
+        .iter()
+        .filter_map(|op| match op {
+            FakeOp::Prefill(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prefills.len(), 1);
+    assert!(prefills[0] < 40, "expected tiny suffix prefill, got {}", prefills[0]);
+    let decoded_s2 = tok.decode(&eng.tokens(), false);
+    assert!(decoded_s2.contains(sys_prompt) && decoded_s2.contains("Short ping"));
+
+    // 3. Continuing Turn 2 (hot) + cold-resuming Turn 3 after unrelated session keeps shared prefix immutable.
+    eng.clear_ops();
+    let (st, s2_t2) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "previous_response_id": s2_t1_id,
+                "input": "Follow up turn 2"
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    let s2_t2_id = s2_t2["id"].as_str().unwrap().to_string();
+    assert_eq!(s2_t2["usage"]["input_tokens_details"]["cached_tokens"], s2_t1["metadata"]["slot_pos"]);
+    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+
+    // Fresh session 3 with DIFFERENT effort ("low") -> prefix MISS
+    eng.clear_ops();
+    let (st, s3_t1) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "input": [
+                    {"role": "developer", "content": sys_prompt},
+                    {"role": "user", "content": "Different effort"}
+                ],
+                "tools": tools,
+                "reasoning": {"effort": "low"}
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(s3_t1["usage"]["input_tokens_details"]["cached_tokens"], 0);
+
+    // Cold-resume s2_t2 from disk after s3 overwrote slot 0
+    eng.clear_ops();
+    let (st, s2_t3) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "previous_response_id": s2_t2_id,
+                "input": "Cold resumed turn 3"
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(s2_t3["usage"]["input_tokens_details"]["cached_tokens"], s2_t2["metadata"]["slot_pos"]);
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+    assert_eq!(fs::read(&prefix_kv).unwrap(), prefix_kv_bytes_before);
+    assert_eq!(fs::read(&prefix_gdn).unwrap(), prefix_gdn_bytes_before);
+
+    // 4. POST /v1/responses/warmup -> first warms (cached: false), second is no-op (cached: true),
+    //    subsequent Turn 1 hits Hot prefix with ZERO SlotReset/KvLoad/GdnLoad/prefix-prefill.
+    let warm_prompt = "Brand new warm system prompt for zero-prefill turn 1.";
+    let warm_body = json!({
+        "model": "qwen4-test",
+        "input": [{"role": "developer", "content": warm_prompt}],
+        "tools": tools,
+        "reasoning": {"effort": "high"}
+    });
+    let (st, w1) = http.post_json("/v1/responses/warmup", &warm_body).await;
+    assert_eq!(st, 200);
+    assert_eq!(w1["status"], "warm");
+    assert_eq!(w1["cached"], false);
+    let warm_prefix_tokens = w1["prefix_tokens"].as_u64().unwrap();
+    assert!(warm_prefix_tokens > 100);
+
+    eng.clear_ops();
+    let (st, w2) = http.post_json("/v1/responses/warmup", &warm_body).await;
+    assert_eq!(st, 200);
+    assert_eq!(w2["cached"], true);
+    assert!(eng.ops().is_empty());
+
+    eng.clear_ops();
+    let (st, hot_t1) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "model": "qwen4-test",
+                "input": [
+                    {"role": "developer", "content": warm_prompt},
+                    {"role": "user", "content": "Hi"}
+                ],
+                "tools": tools,
+                "reasoning": {"effort": "high"}
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(hot_t1["usage"]["input_tokens_details"]["cached_tokens"].as_u64(), Some(warm_prefix_tokens));
+    let hot_ops = eng.ops();
+    assert!(!hot_ops.iter().any(|op| matches!(op, FakeOp::SlotReset(_) | FakeOp::KvLoad(_, _) | FakeOp::GdnLoad(_, _))));
+    let hot_prefills: Vec<usize> = hot_ops
+        .iter()
+        .filter_map(|op| match op {
+            FakeOp::Prefill(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hot_prefills.len(), 1);
+    assert!(hot_prefills[0] < 30);
+
+    srv.abort();
+    store.close();
+
+    // 5. Changing model_fingerprint purges stale prefix files on StateStore open.
+    let eng_v2 = FakeEngine::new_with_fingerprint(tok, "model_fp_v2", vec![]);
+    let store_v2 = StateStore::new(tmp.path(), eng_v2, 1.0, 4096).unwrap();
+    assert!(!prefix_kv.exists() && !prefix_gdn.exists());
+    store_v2.close();
+}
+
+#[tokio::test]
+async fn warmup_skips_cleanly_when_engine_not_loaded() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let spawns = Arc::new(Mutex::new(0usize));
+    let sp_c = Arc::clone(&spawns);
+    let tok_c = tok.clone();
+
+    let cfg = EngineLaunchConfig {
+        engine_bin: "mock".into(),
+        model_path: PathBuf::from("/nonexistent/m.strata"),
+        ple_path: None,
+        ple_io: "direct".into(),
+        embed_io: "disk".into(),
+        mtp_path: None,
+        vision_path: None,
+        pool_mib: 18432,
+        kv_format: "int8".into(),
+        max_ctx: 8192,
+        chunk: 1024,
+        spec: 3,
+        mtp_conf: 0.50,
+        lookup: 4,
+        lookup_max_t: 8,
+        extra_args: vec![],
+        env: HashMap::new(),
+    };
+    let mgr = EngineManager::new(
+        cfg,
+        EngineManagerOptions {
+            ram_headroom_mib: 1500,
+            required_ram_mib: 17000,
+            engine_factory: Some(Arc::new(move |_, _| {
+                *sp_c.lock().unwrap() += 1;
+                Ok(FakeEngine::new_with_fingerprint(tok_c.clone(), "fp", vec![]) as Arc<dyn EngineClient>)
+            })),
+            meminfo_reader: Some(Arc::new(|| {
+                HashMap::from([
+                    ("MemTotal".into(), 27698),
+                    ("MemAvailable".into(), 1000),
+                    ("SwapFree".into(), 0),
+                ])
+            })),
+            ..EngineManagerOptions::default()
+        },
+    )
+    .unwrap();
+
+    let store = Arc::new(StateStore::new(tmp.path(), mgr.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(mgr.clone(), Some(mgr.clone()), tok, store.clone(), HarnessConfig::default());
+    let (http, srv) = spawn_test_server(svc).await;
+
+    let (st, body) = http
+        .post_json("/v1/responses/warmup", &json!({"input": [{"role": "developer", "content": "sys"}]}))
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(body["status"], "skipped");
+    assert_eq!(body["reason"], "engine_not_loaded");
+    assert_eq!(*spawns.lock().unwrap(), 0);
+
+    srv.abort();
+    mgr.shutdown();
+    store.close();
+}
+
+#[tokio::test]
+async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
+    let tmp = TempDir::new().unwrap();
+    let sessions_dir = tmp.path().join("sessions");
+    let cache_dir = tmp.path().join("cache");
+    let cwd1 = tmp.path().join("workspace_one");
+    let cwd2 = tmp.path().join("workspace_two");
+    fs::create_dir_all(&cwd1).unwrap();
+    fs::create_dir_all(&cwd2).unwrap();
+
+    let tok = Qwen4Tokenizer::mini_byte();
+    let tools = vec![json!({"type": "function", "name": "read", "parameters": {"type": "object"}})];
+    let sys_prompt = "You are chardx working in workspace_one.";
+
+    let eng1 = FakeEngine::new_with_fingerprint(tok.clone(), "resume_fp", vec![]);
+    let store1 = Arc::new(StateStore::new(&cache_dir, eng1.clone(), 1.0, 4096).unwrap());
+    let svc1 = ResponsesService::new(
+        eng1.clone(),
+        None,
+        tok.clone(),
+        store1.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".into(),
+            ..HarnessConfig::default()
+        },
+    );
+    let (http1, srv1) = spawn_test_server(svc1).await;
+    let client1 = DaemonClient::new(&format!("http://{}/v1", http1.addr)).unwrap();
+
+    let mut sess = SessionState::new(
+        "qwen4-test".into(),
+        8192,
+        1024,
+        "high".into(),
+        sys_prompt.into(),
+        tools.clone(),
+    );
+    let warm_res = client1.warmup_prefix(&sess.build_warmup_payload()).await.unwrap();
+    assert_eq!(warm_res["status"], "warm");
+    let warm_prefix_tokens = warm_res["prefix_tokens"].as_u64().unwrap();
+
+    eng1.clear_ops();
+    sess.entries.push(SessionEntry::User { text: "Explain state store".into() });
+    let payload1 = sess.build_request_payload(None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    client1.stream_response(&payload1, tx, Arc::new(AtomicBool::new(false))).await.unwrap();
+    let (mut r1_id, mut r1_cached, mut r1_text) = (None, 0u64, String::new());
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            ResponseStreamEvent::TextDelta(d) => r1_text.push_str(&d),
+            ResponseStreamEvent::Completed(resp) => {
+                r1_id = resp["id"].as_str().map(str::to_string);
+                r1_cached = resp["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    let r1_id = r1_id.expect("r1 response_id");
+    assert_eq!(r1_cached, warm_prefix_tokens);
+    assert!(!eng1.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
+
+    sess.entries.push(SessionEntry::Assistant {
+        response_id: Some(r1_id.clone()),
+        reasoning: "plan".into(),
+        text: r1_text,
+        tool_calls: vec![],
+        stop_reason: "completed".into(),
+    });
+
+    let saved_main = sess.to_saved(&cwd1, &["read".into()], 1000);
+    let mut saved_old = saved_main.clone();
+    saved_old.session_id = "11111111-1111-4111-8111-111111111111".into();
+    saved_old.updated_at = saved_main.updated_at.saturating_sub(500);
+    saved_old.title = "Older cwd1 session".into();
+    let mut saved_other = saved_main.clone();
+    saved_other.session_id = "22222222-2222-4222-8222-222222222222".into();
+    saved_other.cwd = cwd2.to_string_lossy().into_owned();
+    saved_other.updated_at = saved_main.updated_at.saturating_add(100);
+    saved_other.title = "Session in cwd2".into();
+
+    save_session(&sessions_dir, &saved_old).unwrap();
+    save_session(&sessions_dir, &saved_main).unwrap();
+    save_session(&sessions_dir, &saved_other).unwrap();
+
+    let cwd1_list = list_sessions(&sessions_dir, Some(&cwd1));
+    assert_eq!(cwd1_list.len(), 2);
+    assert_eq!(cwd1_list[0].session_id, saved_main.session_id);
+    assert_eq!(list_sessions(&sessions_dir, None).len(), 3);
+    let reloaded = load_session(&sessions_dir, &saved_main.session_id[..8]).unwrap();
+    assert_eq!(reloaded.latest_response_id.as_deref(), Some(r1_id.as_str()));
+
+    // Simulate daemon restart on same cache_dir -> HEAD returns true -> cold-loads KV+GDN!
+    srv1.abort();
+    store1.close();
+
+    let eng2 = FakeEngine::new_with_fingerprint(tok.clone(), "resume_fp", vec![]);
+    let store2 = Arc::new(StateStore::new(&cache_dir, eng2.clone(), 1.0, 4096).unwrap());
+    let svc2 = ResponsesService::new(
+        eng2.clone(),
+        None,
+        tok,
+        store2.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".into(),
+            ..HarnessConfig::default()
+        },
+    );
+    let (http2, srv2) = spawn_test_server(svc2).await;
+    let client2 = DaemonClient::new(&format!("http://{}/v1", http2.addr)).unwrap();
+
+    let mut resumed = SessionState::from_saved(
+        reloaded,
+        "qwen4-test",
+        8192,
+        1024,
+        sys_prompt.into(),
+        tools,
+    );
+    assert_eq!(resumed.latest_response_id(), Some(r1_id.as_str()));
+    assert!(client2.head_response_resumable(&r1_id).await);
+
+    resumed.entries.push(SessionEntry::User { text: "Continue after restart".into() });
+    let delta_payload = resumed.build_request_payload(Some(&r1_id));
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    client2.stream_response(&delta_payload, tx2, Arc::new(AtomicBool::new(false))).await.unwrap();
+    let mut r2 = Value::Null;
+    while let Some(ev) = rx2.recv().await {
+        if let ResponseStreamEvent::Completed(resp) = ev {
+            r2 = resp;
+        }
+    }
+    let r2_id = r2["id"].as_str().unwrap().to_string();
+    assert!(r2["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap() > warm_prefix_tokens);
+    assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
+    assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+
+    // Delete responses -> HEAD returns false -> graceful full replay STILL hits system prefix cache!
+    assert_eq!(http2.delete_json(&format!("/v1/responses/{r2_id}")).await.0, 200);
+    assert_eq!(http2.delete_json(&format!("/v1/responses/{r1_id}")).await.0, 200);
+    assert!(!client2.head_response_resumable(&r2_id).await);
+
+    resumed.entries.push(SessionEntry::Assistant {
+        response_id: Some(r2_id),
+        reasoning: "plan".into(),
+        text: "ok".into(),
+        tool_calls: vec![],
+        stop_reason: "completed".into(),
+    });
+    resumed.entries.push(SessionEntry::User { text: "After eviction".into() });
+
+    eng2.clear_ops();
+    let replay_payload = resumed.build_request_payload(None);
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+    client2.stream_response(&replay_payload, tx3, Arc::new(AtomicBool::new(false))).await.unwrap();
+    let mut r3 = Value::Null;
+    while let Some(ev) = rx3.recv().await {
+        if let ResponseStreamEvent::Completed(resp) = ev {
+            r3 = resp;
+        }
+    }
+    assert_eq!(r3["usage"]["input_tokens_details"]["cached_tokens"].as_u64(), Some(warm_prefix_tokens));
+    assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
+    assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
+
+    srv2.abort();
+    store2.close();
+}
+
+#[test]
+fn prefix_cache_respects_lru_disk_quota_and_cli_parses_resume() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let eng = FakeEngine::new_with_fingerprint(tok, "quota_fp", vec![]);
+    let store = StateStore::new(tmp.path(), eng.clone(), 0.0001, 4096).unwrap();
+    store.set_max_cache_bytes_for_test(6_000);
+
+    let h1 = hash_prefix_tokens(&[1, 2, 3, 4]);
+    let h2 = hash_prefix_tokens(&[5, 6, 7, 8]);
+
+    assert_eq!(store.warmup_prefix_slot(&h1).unwrap(), None);
+    eng.prefill(0, &[1, 2, 3, 4], &[], None, None).unwrap();
+    store.save_prefix_checkpoint(&h1, 4, false).unwrap();
+    assert!(tmp.path().join("prefixes").join(format!("{h1}.kv")).exists());
+
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(store.warmup_prefix_slot(&h2).unwrap(), None);
+    eng.prefill(0, &[5, 6, 7, 8], &[], None, None).unwrap();
+    store.save_prefix_checkpoint(&h2, 4, true).unwrap();
+
+    assert!(store.disk_usage_bytes() <= 6_000);
+    assert!(!tmp.path().join("prefixes").join(format!("{h1}.kv")).exists());
+    assert!(tmp.path().join("prefixes").join(format!("{h2}.kv")).exists());
+    store.close();
+
+    // CLI parsing for `chardx resume`
+    let cli = Cli::try_parse_from(["chardx", "resume", "--all", "--last", "--thinking", "high"]).unwrap();
+    match cli.command {
+        Some(Commands::Resume(r)) => {
+            assert!(r.all && r.last && r.session.is_none() && r.chat.thinking == "high");
+        }
+        other => panic!("expected Commands::Resume, got {other:?}"),
+    }
+    let cli_id = Cli::try_parse_from(["chardx", "resume", "a1b2c3d4"]).unwrap();
+    assert!(matches!(cli_id.command, Some(Commands::Resume(r)) if r.session.as_deref() == Some("a1b2c3d4")));
 }
