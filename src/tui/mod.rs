@@ -1,7 +1,8 @@
 pub mod session;
+pub mod session_store;
 pub mod ui;
 
-use std::io;
+use std::io::{self, BufRead, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,7 @@ use crate::client::{
     ClientMetrics, ClientToolCall, DaemonClient, LeaseError, ProgressUpdateEvent,
     ResponseStreamEvent,
 };
-use crate::config::ChatArgs;
+use crate::config::{ChatArgs, ResumeArgs, default_sessions_dir};
 use crate::manager::{EngineStatusPayload, LoadProgressSnapshot};
 use crate::prompt::{SystemPromptOptions, build_system_prompt};
 use crate::tools::bash::run_user_bang_command;
@@ -34,6 +35,11 @@ use crate::tools::{
     SessionToolEnv, is_known_tool, prepare_tool_arguments, tool_definitions_for,
 };
 use crate::tui::session::{NoticeLevel, SessionEntry, SessionState, clamp_thinking_level};
+use crate::tui::session_store::{
+    SavedSession, count_turns, format_relative_age, format_timestamp_short,
+    has_persistable_entries, list_sessions, load_session, now_unix_secs, save_session,
+    short_session_id,
+};
 use crate::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
 
 pub const HELP_TEXT: &str = "\
@@ -54,6 +60,7 @@ Slash commands:
   /compact [focus]         Compact conversation history into a summary checkpoint
   /thinking [level]        Set reasoning level (off|minimal|low|medium|high|xhigh)
   /new                     Start a new session (clears history & previous_response_id)
+  /resume [id]             List or resume a saved session for this directory
   /session                 Show session, engine, and context stats
   /tools                   Show active tools
   /quit                    Release lease and exit
@@ -88,6 +95,14 @@ enum AppEvent {
         output: String,
         include_in_context: bool,
         is_error: bool,
+    },
+    ResumeListReady {
+        text: String,
+        ids: Vec<String>,
+    },
+    ResumeLoaded {
+        saved: Box<SavedSession>,
+        cached: bool,
     },
 }
 
@@ -283,6 +298,10 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
 struct TuiRuntime {
     args: ChatArgs,
     cwd: PathBuf,
+    selected_tools: Vec<String>,
+    sessions_dir: PathBuf,
+    created_at: u64,
+    last_resume_list: Vec<String>,
     client: DaemonClient,
     client_id: String,
     session: SessionState,
@@ -319,6 +338,8 @@ impl TuiRuntime {
         cwd: PathBuf,
         client: DaemonClient,
         tx: mpsc::UnboundedSender<AppEvent>,
+        sessions_dir: PathBuf,
+        initial_session: Option<(SavedSession, Option<bool>)>,
     ) -> Self {
         let selected_tools = parse_selected_tools(&args.tools);
         let mut prompt_opts = SystemPromptOptions::for_cwd(cwd.clone(), selected_tools.clone());
@@ -326,14 +347,46 @@ impl TuiRuntime {
         let system_prompt = build_system_prompt(&prompt_opts);
         let tool_defs = tool_definitions_for(&selected_tools);
 
-        let session = SessionState::new(
-            args.model.clone(),
-            args.context_window,
-            args.max_tokens,
-            args.thinking.clone(),
-            system_prompt,
-            tool_defs,
-        );
+        let (mut session, created_at) = match initial_session {
+            Some((saved, cached_opt)) => {
+                let created = if saved.created_at > 0 {
+                    saved.created_at
+                } else {
+                    now_unix_secs()
+                };
+                let short_id = short_session_id(&saved.session_id).to_string();
+                let mut s = SessionState::from_saved(
+                    saved,
+                    &args.model,
+                    args.context_window,
+                    args.max_tokens,
+                    system_prompt,
+                    tool_defs,
+                );
+                let badge = match cached_opt {
+                    Some(true) => " ([cached] - instant KV/GDN resume)",
+                    Some(false) => " ([replay] - will replay history using prefix cache)",
+                    None => "",
+                };
+                s.entries.push(SessionEntry::Notice {
+                    text: format!("Resumed session {short_id}{badge}."),
+                    level: NoticeLevel::Info,
+                });
+                (s, created)
+            }
+            None => (
+                SessionState::new(
+                    args.model.clone(),
+                    args.context_window,
+                    args.max_tokens,
+                    args.thinking.clone(),
+                    system_prompt,
+                    tool_defs,
+                ),
+                now_unix_secs(),
+            ),
+        };
+        session.max_tool_output_tokens = crate::qwen4_format::DEFAULT_MAX_TOOL_OUTPUT_TOKENS;
         let metrics = ClientMetrics {
             max_ctx: args.context_window,
             ..ClientMetrics::default()
@@ -342,6 +395,10 @@ impl TuiRuntime {
         Self {
             args,
             cwd,
+            selected_tools,
+            sessions_dir,
+            created_at,
+            last_resume_list: Vec::new(),
             client,
             client_id: format!("chardx-{}", crate::util::new_uuid_v4()),
             session,
@@ -370,6 +427,33 @@ impl TuiRuntime {
         }
     }
 
+    fn persist_session(&self) {
+        let saved = self
+            .session
+            .to_saved(&self.cwd, &self.selected_tools, self.created_at);
+        if let Err(e) = save_session(&self.sessions_dir, &saved) {
+            log::warn!("Failed to persist session {}: {e}", saved.session_id);
+        }
+    }
+
+    fn trigger_prefix_warmup(&self) {
+        if !self.engine_loaded
+            || has_persistable_entries(&self.session.entries)
+            || self.pending_prompt_after_load
+            || self.streaming.active
+        {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let c = self.client.clone();
+        let payload = self.session.build_warmup_payload();
+        tokio::spawn(async move {
+            let _ = c.warmup_prefix(&payload).await;
+        });
+    }
+
     fn notice(&mut self, level: NoticeLevel, msg: impl Into<String>) {
         self.session.entries.push(SessionEntry::Notice {
             text: msg.into(),
@@ -382,6 +466,7 @@ impl TuiRuntime {
         if !lease_enabled() {
             self.lease_held = true;
             self.engine_loaded = true;
+            self.trigger_prefix_warmup();
             return;
         }
         if self.lease_in_flight {
@@ -628,11 +713,17 @@ impl TuiRuntime {
                 });
             }
             "new" => {
+                self.persist_session();
                 self.session.reset();
+                self.created_at = now_unix_secs();
                 self.metrics.used_tokens = 0;
                 self.metrics.cached_tokens = 0;
                 self.metrics.output_tokens = 0;
                 self.notice(NoticeLevel::Info, "New session started.");
+                self.trigger_prefix_warmup();
+            }
+            "resume" => {
+                self.handle_resume_command(arg);
             }
             "thinking" => {
                 if arg.is_empty() {
@@ -734,6 +825,117 @@ impl TuiRuntime {
                 );
             }
         }
+    }
+
+    fn handle_resume_command(&mut self, arg: &str) {
+        if arg.is_empty() {
+            let sessions_dir = self.sessions_dir.clone();
+            let cwd = self.cwd.clone();
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            if tokio::runtime::Handle::try_current().is_err() {
+                let sessions = list_sessions(&sessions_dir, Some(&cwd));
+                let ids = sessions.iter().take(15).map(|s| s.session_id.clone()).collect();
+                let text = format_resume_notice(&sessions[..sessions.len().min(15)], &vec![false; sessions.len().min(15)], &cwd);
+                self.last_resume_list = ids;
+                self.notice(NoticeLevel::Info, text);
+                return;
+            }
+            tokio::spawn(async move {
+                let sessions: Vec<SavedSession> = list_sessions(&sessions_dir, Some(&cwd))
+                    .into_iter()
+                    .take(15)
+                    .collect();
+                let cached_flags = probe_sessions_cached(&client, &sessions).await;
+                let ids = sessions.iter().map(|s| s.session_id.clone()).collect();
+                let text = format_resume_notice(&sessions, &cached_flags, &cwd);
+                let _ = tx.send(AppEvent::ResumeListReady { text, ids });
+            });
+            return;
+        }
+
+        let target_id = if let Ok(num) = arg.parse::<usize>()
+            && num >= 1
+        {
+            if let Some(id) = self.last_resume_list.get(num - 1) {
+                id.clone()
+            } else {
+                let sessions = list_sessions(&self.sessions_dir, Some(&self.cwd));
+                match sessions.get(num - 1) {
+                    Some(s) => s.session_id.clone(),
+                    None => {
+                        self.notice(
+                            NoticeLevel::Error,
+                            format!(
+                                "Session #{num} not found ({} saved sessions for this directory).",
+                                sessions.len()
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+        } else {
+            arg.to_string()
+        };
+
+        let saved = match load_session(&self.sessions_dir, &target_id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.notice(NoticeLevel::Error, e);
+                return;
+            }
+        };
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.apply_resumed_session(saved, false);
+            return;
+        }
+
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let cached = probe_session_cached(&client, &saved).await;
+            let _ = tx.send(AppEvent::ResumeLoaded {
+                saved: Box::new(saved),
+                cached,
+            });
+        });
+    }
+
+    fn apply_resumed_session(&mut self, saved: SavedSession, cached: bool) {
+        self.persist_session();
+        let short_id = short_session_id(&saved.session_id).to_string();
+        let created = if saved.created_at > 0 {
+            saved.created_at
+        } else {
+            now_unix_secs()
+        };
+        let system_prompt = self.session.system_prompt.clone();
+        let tools = self.session.tools.clone();
+        let context_window = self.session.context_window;
+        let max_tokens = self.session.max_tokens;
+        self.session = SessionState::from_saved(
+            saved,
+            &self.args.model,
+            context_window,
+            max_tokens,
+            system_prompt,
+            tools,
+        );
+        self.created_at = created;
+        self.metrics.used_tokens = 0;
+        self.metrics.cached_tokens = 0;
+        self.metrics.output_tokens = 0;
+        let badge = if cached {
+            "[cached] - instant KV/GDN resume"
+        } else {
+            "[replay] - will replay history using prefix cache"
+        };
+        self.notice(
+            NoticeLevel::Info,
+            format!("Resumed session {short_id} ({badge})."),
+        );
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -930,6 +1132,8 @@ impl TuiRuntime {
                         if self.pending_prompt_after_load && self.lease_held {
                             self.pending_prompt_after_load = false;
                             self.start_model_turn();
+                        } else if status.loaded {
+                            self.trigger_prefix_warmup();
                         }
                     }
                     Err(LeaseError::InsufficientMemory { check, .. }) => {
@@ -1036,6 +1240,7 @@ impl TuiRuntime {
                         tool_calls: calls.clone(),
                         stop_reason: stop_reason.clone(),
                     });
+                    self.persist_session();
                 }
 
                 if !was_aborted && stop_reason != "error" && !calls.is_empty() {
@@ -1097,6 +1302,7 @@ impl TuiRuntime {
                     Ok((summary, file_tags)) => {
                         let full = format!("{}{}", summary.trim(), file_tags);
                         self.session.entries.push(SessionEntry::Compaction { summary: full });
+                        self.persist_session();
                         self.notice(
                             NoticeLevel::Info,
                             "Context compacted. Next turn will start a fresh checkpoint from summary.",
@@ -1122,6 +1328,7 @@ impl TuiRuntime {
                         format!("Ran `{command}`\n```\n{output}\n```")
                     };
                     self.session.entries.push(SessionEntry::User { text: formatted });
+                    self.persist_session();
                 } else {
                     let lvl = if is_error {
                         NoticeLevel::Warning
@@ -1130,6 +1337,13 @@ impl TuiRuntime {
                     };
                     self.notice(lvl, format!("$ {command}\n{output}"));
                 }
+            }
+            AppEvent::ResumeListReady { text, ids } => {
+                self.last_resume_list = ids;
+                self.notice(NoticeLevel::Info, text);
+            }
+            AppEvent::ResumeLoaded { saved, cached } => {
+                self.apply_resumed_session(*saved, cached);
             }
         }
     }
@@ -1160,12 +1374,185 @@ impl TuiRuntime {
     }
 }
 
+async fn probe_session_cached(client: &DaemonClient, session: &SavedSession) -> bool {
+    match session.latest_response_id.as_deref() {
+        Some(rid) if !rid.is_empty() => client.head_response_resumable(rid).await,
+        _ => false,
+    }
+}
+
+async fn probe_sessions_cached(client: &DaemonClient, sessions: &[SavedSession]) -> Vec<bool> {
+    let mut handles = Vec::with_capacity(sessions.len());
+    for s in sessions {
+        let c = client.clone();
+        let rid = s.latest_response_id.clone();
+        handles.push(tokio::spawn(async move {
+            match rid.as_deref() {
+                Some(id) if !id.is_empty() => c.head_response_resumable(id).await,
+                _ => false,
+            }
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        out.push(h.await.unwrap_or(false));
+    }
+    out
+}
+
+fn shorten_home_path(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = path.strip_prefix(&home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        if rest.starts_with('/') {
+            return format!("~{rest}");
+        }
+    }
+    path.to_string()
+}
+
+fn format_session_row(
+    idx: usize,
+    s: &SavedSession,
+    cached: bool,
+    now: u64,
+    include_cwd: bool,
+) -> String {
+    let ts = format_timestamp_short(s.updated_at);
+    let age = format_relative_age(s.updated_at, now);
+    let badge = if cached { "[cached]" } else { "[replay]" };
+    let turns = count_turns(&s.entries);
+    let turn_word = if turns == 1 { "turn" } else { "turns" };
+    let short_id = short_session_id(&s.session_id);
+    if include_cwd {
+        let cwd_disp = shorten_home_path(&s.cwd);
+        format!(
+            "  [{idx}] {ts} ({age})  {badge}  {turns} {turn_word}  [{cwd_disp}]  \"{}\"  ({short_id})",
+            s.title
+        )
+    } else {
+        format!(
+            "  [{idx}] {ts} ({age})  {badge}  {turns} {turn_word}  \"{}\"  ({short_id})",
+            s.title
+        )
+    }
+}
+
+fn format_resume_notice(
+    sessions: &[SavedSession],
+    cached_flags: &[bool],
+    cwd: &std::path::Path,
+) -> String {
+    if sessions.is_empty() {
+        return format!("No saved sessions found for {}.", cwd.display());
+    }
+    let now = now_unix_secs();
+    let mut lines = Vec::with_capacity(sessions.len() + 2);
+    lines.push(format!("Saved sessions for {}:", shorten_home_path(&cwd.to_string_lossy())));
+    for (i, s) in sessions.iter().enumerate() {
+        let cached = cached_flags.get(i).copied().unwrap_or(false);
+        lines.push(format_session_row(i + 1, s, cached, now, false));
+    }
+    lines.push("Use /resume <number|id> to switch session.".to_string());
+    lines.join("\n")
+}
+
 pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
+    run_tui_with_session(args, None).await
+}
+
+pub async fn run_resume(args: ResumeArgs) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
+    let sessions_dir = default_sessions_dir();
+    let client = DaemonClient::new(&args.chat.url)?;
+
+    if let Some(ref id) = args.session {
+        let saved = load_session(&sessions_dir, id)?;
+        let cached = probe_session_cached(&client, &saved).await;
+        return run_tui_with_session(args.chat, Some((saved, Some(cached)))).await;
+    }
+
+    let cwd_filter = if args.all { None } else { Some(cwd.as_path()) };
+    let sessions = list_sessions(&sessions_dir, cwd_filter);
+    if sessions.is_empty() {
+        return Err(if args.all {
+            format!("No saved sessions found in {}.", sessions_dir.display())
+        } else {
+            format!(
+                "No saved sessions found for {}. Use `chardx resume --all` to list sessions from all directories.",
+                cwd.display()
+            )
+        });
+    }
+
+    if args.last {
+        let saved = sessions.into_iter().next().unwrap();
+        let cached = probe_session_cached(&client, &saved).await;
+        return run_tui_with_session(args.chat, Some((saved, Some(cached)))).await;
+    }
+
+    let shown: Vec<SavedSession> = sessions.into_iter().take(20).collect();
+    let cached_flags = probe_sessions_cached(&client, &shown).await;
+    let now = now_unix_secs();
+
+    if args.all {
+        println!("Saved sessions (all directories):");
+    } else {
+        println!(
+            "Saved sessions for {}:",
+            shorten_home_path(&cwd.to_string_lossy())
+        );
+    }
+    for (i, s) in shown.iter().enumerate() {
+        let cached = cached_flags.get(i).copied().unwrap_or(false);
+        println!("{}", format_session_row(i + 1, s, cached, now, args.all));
+    }
+
+    print!("Select session [1-{}, Enter=1, q=cancel]: ", shown.len());
+    io::stdout()
+        .flush()
+        .map_err(|e| format!("Failed to flush stdout: {e}"))?;
+
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("Failed to read selection: {e}"))?;
+    let trimmed = line.trim();
+    if matches!(trimmed, "q" | "Q" | "quit" | "cancel") {
+        return Ok(());
+    }
+
+    let (selected, cached) = if trimmed.is_empty() {
+        (shown[0].clone(), cached_flags[0])
+    } else if let Ok(num) = trimmed.parse::<usize>()
+        && num >= 1
+        && num <= shown.len()
+    {
+        (shown[num - 1].clone(), cached_flags[num - 1])
+    } else {
+        let saved = load_session(&sessions_dir, trimmed)?;
+        let c = probe_session_cached(&client, &saved).await;
+        (saved, c)
+    };
+
+    run_tui_with_session(args.chat, Some((selected, Some(cached)))).await
+}
+
+pub async fn run_tui_with_session(
+    args: ChatArgs,
+    initial_session: Option<(SavedSession, Option<bool>)>,
+) -> Result<(), String> {
     if let Some(prompt_text) = args.print.clone() {
         return run_headless_print(args, prompt_text).await;
     }
 
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
+    let sessions_dir = default_sessions_dir();
     let client = DaemonClient::new(&args.url)?;
 
     let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -1182,7 +1569,14 @@ pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
         }
     });
 
-    let mut rt = TuiRuntime::new(args.clone(), cwd, client.clone(), app_tx.clone());
+    let mut rt = TuiRuntime::new(
+        args.clone(),
+        cwd,
+        client.clone(),
+        app_tx.clone(),
+        sessions_dir,
+        initial_session,
+    );
 
     // Eagerly acquire lease on session start (renders progress bar smoothly!)
     rt.trigger_lease_acquire(false, false);
@@ -1278,7 +1672,8 @@ pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
     }
     .await;
 
-    // Cleanly restore terminal and release lease!
+    // Persist session state on exit and cleanly restore terminal + release lease!
+    rt.persist_session();
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), ResetColor, LeaveAlternateScreen);
     let _ = terminal.show_cursor();
@@ -1312,7 +1707,14 @@ mod tests {
         };
         let client = DaemonClient::new(&args.url).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
-        TuiRuntime::new(args, PathBuf::from("."), client, tx)
+        TuiRuntime::new(
+            args,
+            PathBuf::from("."),
+            client,
+            tx,
+            PathBuf::from("/tmp/chardx-test-unused"),
+            None,
+        )
     }
 
     #[test]
@@ -1340,6 +1742,7 @@ mod tests {
                     "/compact",
                     "/thinking",
                     "/new",
+                    "/resume",
                     "/session",
                     "!<cmd>",
                 ] {
@@ -1361,5 +1764,50 @@ mod tests {
         rt.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         assert_eq!(rt.input, "line1\na\nb");
         assert!(rt.session.entries.is_empty());
+    }
+
+    #[test]
+    fn slash_resume_lists_and_switches_sessions_synchronously() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let args = ChatArgs {
+            url: "http://127.0.0.1:8787/v1".into(),
+            model: "qwen4-35b-a3b-compact".into(),
+            context_window: 32768,
+            max_tokens: 8192,
+            thinking: "medium".into(),
+            tools: "read,bash,edit,write".into(),
+            allow_unconfirmed_writes: false,
+            print: None,
+            append_system_prompt: None,
+            lease_ttl_s: 60,
+            heartbeat_ms: 20000,
+        };
+        let client = DaemonClient::new(&args.url).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut rt = TuiRuntime::new(args, cwd.clone(), client, tx, sessions_dir.clone(), None);
+
+        // Create and save a session via TurnStreamEnded
+        rt.session.entries.push(SessionEntry::User {
+            text: "Debug prefix cache".into(),
+        });
+        rt.streaming.text = "Investigating now.".into();
+        rt.cur_resp_id = Some("resp_saved_1".into());
+        rt.handle_app_event(AppEvent::TurnStreamEnded);
+        let orig_sid = rt.session.session_id.clone();
+
+        // Start a new session, then /resume 1 back to the saved session
+        rt.handle_slash_command("new");
+        assert_ne!(rt.session.session_id, orig_sid);
+
+        rt.handle_slash_command("resume");
+        assert_eq!(rt.last_resume_list, vec![orig_sid.clone()]);
+
+        rt.handle_slash_command("resume 1");
+        assert_eq!(rt.session.session_id, orig_sid);
+        assert_eq!(rt.session.latest_response_id(), Some("resp_saved_1"));
     }
 }

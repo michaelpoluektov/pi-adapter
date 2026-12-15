@@ -1,15 +1,38 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::engine::{EngineClient, EngineError};
 use crate::util::rand_hex;
 
 pub const KV_PAGE_TOKENS: usize = 64;
+
+/// Compute the deterministic 32-hex-char SHA-256 key for a prefix token sequence.
+pub fn hash_prefix_tokens(tokens: &[u32]) -> String {
+    let mut h = Sha256::new();
+    for &t in tokens {
+        h.update(t.to_le_bytes());
+    }
+    let digest = h.finalize();
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixPrepare {
+    Hot { branch_id: String, pos: usize },
+    Loaded { branch_id: String, pos: usize },
+    Miss { branch_id: String },
+}
 
 #[derive(Debug, Clone)]
 pub enum StoreError {
@@ -84,12 +107,14 @@ struct StoreInner {
     hot_response_id: Option<String>,
     hot_branch_id: Option<String>,
     hot_dirty: bool,
+    hot_prefix_hash: Option<(String, usize)>,
     max_cache_bytes: u64,
 }
 
 pub struct StateStore {
     branches_dir: PathBuf,
     gdn_dir: PathBuf,
+    prefixes_dir: PathBuf,
     engine: Arc<dyn EngineClient>,
     model_hash: String,
     checkpoint_interval_tokens: usize,
@@ -123,8 +148,10 @@ impl StateStore {
         let root = cache_dir.as_ref();
         let branches_dir = root.join("branches");
         let gdn_dir = root.join("gdn");
+        let prefixes_dir = root.join("prefixes");
         std::fs::create_dir_all(&branches_dir).map_err(|e| StoreError::Io(e.to_string()))?;
         std::fs::create_dir_all(&gdn_dir).map_err(|e| StoreError::Io(e.to_string()))?;
+        std::fs::create_dir_all(&prefixes_dir).map_err(|e| StoreError::Io(e.to_string()))?;
 
         let model_hash = engine.model_fingerprint().to_string();
         let max_cache_bytes =
@@ -136,6 +163,7 @@ impl StateStore {
         Ok(Self {
             branches_dir,
             gdn_dir,
+            prefixes_dir,
             engine,
             model_hash,
             checkpoint_interval_tokens: checkpoint_interval_tokens.max(512),
@@ -144,6 +172,7 @@ impl StateStore {
                 hot_response_id: None,
                 hot_branch_id: None,
                 hot_dirty: false,
+                hot_prefix_hash: None,
                 max_cache_bytes,
             }),
         })
@@ -155,6 +184,15 @@ impl StateStore {
 
     pub fn hot_response_id(&self) -> Option<String> {
         self.inner.lock().unwrap().hot_response_id.clone()
+    }
+
+    pub fn hot_prefix_hash(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .hot_prefix_hash
+            .as_ref()
+            .map(|(h, _)| h.clone())
     }
 
     fn init_schema(db: &Connection) -> Result<(), StoreError> {
@@ -186,6 +224,14 @@ impl StateStore {
                  created_at REAL NOT NULL,
                  last_used_at REAL NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS prefix_cache (
+                 prefix_hash TEXT PRIMARY KEY,
+                 model_hash TEXT NOT NULL,
+                 pos INTEGER NOT NULL,
+                 kv_path TEXT NOT NULL,
+                 gdn_path TEXT NOT NULL,
+                 last_used_at REAL NOT NULL
+             );
              CREATE INDEX IF NOT EXISTS idx_resp_branch ON responses(branch_id);
              CREATE INDEX IF NOT EXISTS idx_resp_parent ON responses(parent_id);",
         )?;
@@ -196,6 +242,8 @@ impl StateStore {
         for sql in [
             "SELECT gdn_path FROM responses WHERE model_hash != ?1 AND gdn_path IS NOT NULL",
             "SELECT kv_path FROM branches WHERE model_hash != ?1",
+            "SELECT kv_path FROM prefix_cache WHERE model_hash != ?1",
+            "SELECT gdn_path FROM prefix_cache WHERE model_hash != ?1",
         ] {
             let mut stmt = db.prepare(sql)?;
             let paths: Vec<String> = stmt
@@ -212,6 +260,10 @@ impl StateStore {
         )?;
         db.execute(
             "DELETE FROM branches WHERE model_hash != ?1",
+            params![model_hash],
+        )?;
+        db.execute(
+            "DELETE FROM prefix_cache WHERE model_hash != ?1",
             params![model_hash],
         )?;
         Ok(())
@@ -352,6 +404,7 @@ impl StateStore {
         inner.hot_response_id = None;
         inner.hot_branch_id = None;
         inner.hot_dirty = false;
+        inner.hot_prefix_hash = None;
     }
 
     pub fn flush_hot_slot(&self) -> Result<(), StoreError> {
@@ -413,7 +466,7 @@ impl StateStore {
             params![gdn_path, now, response_id],
         )?;
 
-        self.enforce_disk_quota_locked(inner, &br.branch_id, response_id)?;
+        self.enforce_disk_quota_locked(inner, Some(&br.branch_id), Some(response_id), None)?;
         Ok(())
     }
 
@@ -430,6 +483,186 @@ impl StateStore {
         Ok(())
     }
 
+    fn lookup_prefix_locked(
+        &self,
+        db: &Connection,
+        prefix_hash: &str,
+    ) -> Result<Option<(usize, String, String)>, StoreError> {
+        let row: Option<(i64, String, String)> = db
+            .query_row(
+                "SELECT pos, kv_path, gdn_path FROM prefix_cache
+                 WHERE prefix_hash = ?1 AND model_hash = ?2",
+                params![prefix_hash, self.model_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((pos, kv_path, gdn_path)) = row else {
+            return Ok(None);
+        };
+        if Path::new(&kv_path).exists() && Path::new(&gdn_path).exists() {
+            Ok(Some((pos as usize, kv_path, gdn_path)))
+        } else {
+            unlink_quiet(Some(&kv_path));
+            unlink_quiet(Some(&gdn_path));
+            let _ = db.execute(
+                "DELETE FROM prefix_cache WHERE prefix_hash = ?1",
+                params![prefix_hash],
+            );
+            Ok(None)
+        }
+    }
+
+    fn touch_prefix_locked(db: &Connection, prefix_hash: &str) {
+        let now = now_unix();
+        let _ = db.execute(
+            "UPDATE prefix_cache SET last_used_at = ?1 WHERE prefix_hash = ?2",
+            params![now, prefix_hash],
+        );
+    }
+
+    /// Prepare slot 0 for a fresh conversation (`previous_response_id == None`) using the
+    /// deterministic system-prompt + tools prefix cache. Always allocates a fresh `branch_id`
+    /// so shared `prefixes/<hash>.kv` files remain immutable.
+    pub fn prepare_for_prefix(&self, prefix_hash: &str) -> Result<PrefixPrepare, StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        self.flush_hot_slot_locked(&mut inner)?;
+
+        // 1. Already hot in slot 0 (e.g. from /v1/responses/warmup): zero reset, zero I/O!
+        if let Some((ref hot_hash, pos)) = inner.hot_prefix_hash
+            && hot_hash == prefix_hash
+        {
+            let br = self.new_branch_locked(&inner.db)?;
+            Self::touch_prefix_locked(&inner.db, prefix_hash);
+            inner.hot_prefix_hash = None;
+            inner.hot_response_id = None;
+            inner.hot_branch_id = Some(br.branch_id.clone());
+            inner.hot_dirty = false;
+            return Ok(PrefixPrepare::Hot {
+                branch_id: br.branch_id,
+                pos,
+            });
+        }
+
+        // 2. Present on disk in prefix_cache: reset + load immutable prefix KV + GDN.
+        if let Some((pos, kv_path, gdn_path)) = self.lookup_prefix_locked(&inner.db, prefix_hash)? {
+            inner.hot_response_id = None;
+            inner.hot_branch_id = None;
+            inner.hot_dirty = false;
+            inner.hot_prefix_hash = None;
+
+            self.engine.slot_reset(0)?;
+            self.engine.kv_load(0, Path::new(&kv_path), -1)?;
+            self.engine.gdn_load(0, Path::new(&gdn_path))?;
+
+            Self::touch_prefix_locked(&inner.db, prefix_hash);
+            let br = self.new_branch_locked(&inner.db)?;
+            inner.hot_branch_id = Some(br.branch_id.clone());
+            return Ok(PrefixPrepare::Loaded {
+                branch_id: br.branch_id,
+                pos,
+            });
+        }
+
+        // 3. Cache miss: reset slot 0 so caller can prefill prefix, checkpoint, and continue.
+        inner.hot_response_id = None;
+        inner.hot_branch_id = None;
+        inner.hot_dirty = false;
+        inner.hot_prefix_hash = None;
+
+        self.engine.slot_reset(0)?;
+        let br = self.new_branch_locked(&inner.db)?;
+        inner.hot_branch_id = Some(br.branch_id.clone());
+        Ok(PrefixPrepare::Miss {
+            branch_id: br.branch_id,
+        })
+    }
+
+    /// Save the current slot 0 state (after prefilling `prefix_tokens`) into the shared prefix
+    /// cache. Set `keep_hot_prefix = true` during warmup so the next Turn 1 hits `PrefixPrepare::Hot`.
+    pub fn save_prefix_checkpoint(
+        &self,
+        prefix_hash: &str,
+        pos: usize,
+        keep_hot_prefix: bool,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let kv_path_buf = self.prefixes_dir.join(format!("{prefix_hash}.kv"));
+        let gdn_path_buf = self.prefixes_dir.join(format!("{prefix_hash}.gdn"));
+        let kv_path = kv_path_buf.to_string_lossy().into_owned();
+        let gdn_path = gdn_path_buf.to_string_lossy().into_owned();
+
+        self.engine.kv_save(0, &kv_path_buf, 0)?;
+        self.engine.gdn_save(0, &gdn_path_buf)?;
+
+        let now = now_unix();
+        inner.db.execute(
+            "INSERT INTO prefix_cache(prefix_hash, model_hash, pos, kv_path, gdn_path, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(prefix_hash) DO UPDATE SET
+                 model_hash = excluded.model_hash,
+                 pos = excluded.pos,
+                 kv_path = excluded.kv_path,
+                 gdn_path = excluded.gdn_path,
+                 last_used_at = excluded.last_used_at",
+            params![prefix_hash, self.model_hash, pos as i64, kv_path, gdn_path, now],
+        )?;
+
+        if keep_hot_prefix {
+            inner.hot_response_id = None;
+            inner.hot_branch_id = None;
+            inner.hot_dirty = false;
+            inner.hot_prefix_hash = Some((prefix_hash.to_string(), pos));
+        } else {
+            inner.hot_prefix_hash = None;
+        }
+
+        let protected_branch = inner.hot_branch_id.clone();
+        self.enforce_disk_quota_locked(
+            &mut inner,
+            protected_branch.as_deref(),
+            None,
+            Some(prefix_hash),
+        )?;
+        Ok(())
+    }
+
+    /// Ensure slot 0 is warm with `prefix_hash` (for `POST /v1/responses/warmup`).
+    /// Returns `Ok(Some(pos))` if already hot or loaded from disk; `Ok(None)` after `slot_reset(0)`
+    /// if the caller must prefill the prefix and call `save_prefix_checkpoint(hash, pos, true)`.
+    pub fn warmup_prefix_slot(&self, prefix_hash: &str) -> Result<Option<usize>, StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some((ref hot_hash, pos)) = inner.hot_prefix_hash
+            && hot_hash == prefix_hash
+        {
+            Self::touch_prefix_locked(&inner.db, prefix_hash);
+            return Ok(Some(pos));
+        }
+
+        self.flush_hot_slot_locked(&mut inner)?;
+
+        if let Some((pos, kv_path, gdn_path)) = self.lookup_prefix_locked(&inner.db, prefix_hash)? {
+            inner.hot_response_id = None;
+            inner.hot_branch_id = None;
+            inner.hot_dirty = false;
+            inner.hot_prefix_hash = None;
+
+            self.engine.slot_reset(0)?;
+            self.engine.kv_load(0, Path::new(&kv_path), -1)?;
+            self.engine.gdn_load(0, Path::new(&gdn_path))?;
+
+            Self::touch_prefix_locked(&inner.db, prefix_hash);
+            inner.hot_prefix_hash = Some((prefix_hash.to_string(), pos));
+            return Ok(Some(pos));
+        }
+
+        inner.hot_response_id = None;
+        inner.hot_branch_id = None;
+        inner.hot_dirty = false;
+        inner.hot_prefix_hash = None;
+        self.engine.slot_reset(0)?;
+        Ok(None)
+    }
+
     pub fn prepare_for_request(
         &self,
         previous_response_id: Option<&str>,
@@ -437,11 +670,13 @@ impl StateStore {
         let mut inner = self.inner.lock().unwrap();
         let Some(prev_id) = previous_response_id else {
             self.flush_hot_slot_locked(&mut inner)?;
+            inner.hot_response_id = None;
+            inner.hot_branch_id = None;
+            inner.hot_dirty = false;
+            inner.hot_prefix_hash = None;
             self.engine.slot_reset(0)?;
             let br = self.new_branch_locked(&inner.db)?;
-            inner.hot_response_id = None;
             inner.hot_branch_id = Some(br.branch_id.clone());
-            inner.hot_dirty = false;
             return Ok((None, br.branch_id));
         };
 
@@ -469,6 +704,7 @@ impl StateStore {
             };
             Self::touch_locked(&inner.db, &parent.response_id, &target_branch_id)?;
             inner.hot_branch_id = Some(target_branch_id.clone());
+            inner.hot_prefix_hash = None;
             return Ok((Some(parent), target_branch_id));
         }
 
@@ -488,6 +724,10 @@ impl StateStore {
             .ok_or_else(|| StoreError::NotFound("Missing ancestor gdn_path".to_string()))?;
 
         self.flush_hot_slot_locked(&mut inner)?;
+        inner.hot_response_id = None;
+        inner.hot_branch_id = None;
+        inner.hot_dirty = false;
+        inner.hot_prefix_hash = None;
         self.engine.slot_reset(0)?;
 
         let need_pages = ceil_pages(anc.pos) as isize;
@@ -512,6 +752,7 @@ impl StateStore {
         inner.hot_response_id = Some(parent.response_id.clone());
         inner.hot_branch_id = Some(target_branch_id.clone());
         inner.hot_dirty = false;
+        inner.hot_prefix_hash = None;
         Self::touch_locked(&inner.db, &parent.response_id, &target_branch_id)?;
         Ok((Some(parent), target_branch_id))
     }
@@ -554,6 +795,7 @@ impl StateStore {
 
         inner.hot_response_id = Some(p.response_id.to_string());
         inner.hot_branch_id = Some(p.branch_id.to_string());
+        inner.hot_prefix_hash = None;
 
         let should_save = (!p.has_tool_calls)
             || (br.kv_saved_pages == 0 && p.parent_id.is_some())
@@ -588,7 +830,7 @@ impl StateStore {
 
     pub fn disk_usage_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for d in [&self.branches_dir, &self.gdn_dir] {
+        for d in [&self.branches_dir, &self.gdn_dir, &self.prefixes_dir] {
             if let Ok(entries) = std::fs::read_dir(d) {
                 for entry in entries.flatten() {
                     if let Ok(meta) = entry.metadata()
@@ -605,8 +847,9 @@ impl StateStore {
     fn enforce_disk_quota_locked(
         &self,
         inner: &mut StoreInner,
-        protected_branch: &str,
-        protected_response: &str,
+        protected_branch: Option<&str>,
+        protected_response: Option<&str>,
+        protected_prefix: Option<&str>,
     ) -> Result<(), StoreError> {
         let mut usage = self.disk_usage_bytes();
         if usage <= inner.max_cache_bytes {
@@ -622,7 +865,9 @@ impl StateStore {
                 .filter_map(Result::ok)
                 .collect()
         };
-        tip_ids.insert(protected_response.to_string());
+        if let Some(pr) = protected_response {
+            tip_ids.insert(pr.to_string());
+        }
 
         let cands: Vec<(String, String)> = {
             let mut stmt = inner.db.prepare(
@@ -650,41 +895,124 @@ impl StateStore {
             usage = usage.saturating_sub(sz);
         }
 
-        // Phase 2: Evict oldest inactive entire branches (.kv + all .gdn on that branch).
-        let branches: Vec<(String, String)> = {
-            let mut stmt = inner.db.prepare(
-                "SELECT branch_id, kv_path FROM branches WHERE branch_id != ?1 ORDER BY last_used_at ASC",
-            )?;
-            stmt.query_map(params![protected_branch], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .filter_map(Result::ok)
-                .collect()
-        };
-        for (bid, kv_path) in branches {
+        // Phase 2: Global LRU eviction across inactive branches and unused prefix_cache entries.
+        enum EvictItem {
+            Branch {
+                branch_id: String,
+                kv_path: String,
+            },
+            Prefix {
+                prefix_hash: String,
+                kv_path: String,
+                gdn_path: String,
+            },
+        }
+
+        let hot_branch = inner.hot_branch_id.clone();
+        let hot_prefix = inner.hot_prefix_hash.as_ref().map(|(h, _)| h.clone());
+        let mut evictables: Vec<(f64, EvictItem)> = Vec::new();
+
+        {
+            let mut stmt = inner
+                .db
+                .prepare("SELECT branch_id, kv_path, last_used_at FROM branches")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })?
+                .filter_map(Result::ok);
+            for (bid, kv_path, ts) in rows {
+                if protected_branch == Some(bid.as_str()) || hot_branch.as_deref() == Some(bid.as_str())
+                {
+                    continue;
+                }
+                evictables.push((ts, EvictItem::Branch { branch_id: bid, kv_path }));
+            }
+        }
+
+        {
+            let mut stmt = inner
+                .db
+                .prepare("SELECT prefix_hash, kv_path, gdn_path, last_used_at FROM prefix_cache")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, f64>(3)?,
+                    ))
+                })?
+                .filter_map(Result::ok);
+            for (ph, kv_path, gdn_path, ts) in rows {
+                if protected_prefix == Some(ph.as_str()) || hot_prefix.as_deref() == Some(ph.as_str())
+                {
+                    continue;
+                }
+                evictables.push((
+                    ts,
+                    EvictItem::Prefix {
+                        prefix_hash: ph,
+                        kv_path,
+                        gdn_path,
+                    },
+                ));
+            }
+        }
+
+        evictables.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        for (_, item) in evictables {
             if usage <= inner.max_cache_bytes {
                 return Ok(());
             }
-            let gdns: Vec<String> = {
-                let mut stmt = inner.db.prepare(
-                    "SELECT gdn_path FROM responses WHERE branch_id = ?1 AND gdn_path IS NOT NULL",
-                )?;
-                stmt.query_map(params![bid], |r| r.get(0))?
-                    .filter_map(Result::ok)
-                    .collect()
-            };
-            for gp in gdns {
-                let sz = std::fs::metadata(&gp).map(|m| m.len()).unwrap_or(0);
-                unlink_quiet(Some(&gp));
-                usage = usage.saturating_sub(sz);
+            match item {
+                EvictItem::Branch { branch_id, kv_path } => {
+                    let gdns: Vec<String> = {
+                        let mut stmt = inner.db.prepare(
+                            "SELECT gdn_path FROM responses WHERE branch_id = ?1 AND gdn_path IS NOT NULL",
+                        )?;
+                        stmt.query_map(params![branch_id], |r| r.get(0))?
+                            .filter_map(Result::ok)
+                            .collect()
+                    };
+                    for gp in gdns {
+                        let sz = std::fs::metadata(&gp).map(|m| m.len()).unwrap_or(0);
+                        unlink_quiet(Some(&gp));
+                        usage = usage.saturating_sub(sz);
+                    }
+                    let ksz = std::fs::metadata(&kv_path).map(|m| m.len()).unwrap_or(0);
+                    unlink_quiet(Some(&kv_path));
+                    usage = usage.saturating_sub(ksz);
+                    inner.db.execute(
+                        "DELETE FROM responses WHERE branch_id = ?1",
+                        params![branch_id],
+                    )?;
+                    inner.db.execute(
+                        "DELETE FROM branches WHERE branch_id = ?1",
+                        params![branch_id],
+                    )?;
+                }
+                EvictItem::Prefix {
+                    prefix_hash,
+                    kv_path,
+                    gdn_path,
+                } => {
+                    let ksz = std::fs::metadata(&kv_path).map(|m| m.len()).unwrap_or(0);
+                    let gsz = std::fs::metadata(&gdn_path).map(|m| m.len()).unwrap_or(0);
+                    unlink_quiet(Some(&kv_path));
+                    unlink_quiet(Some(&gdn_path));
+                    usage = usage.saturating_sub(ksz.saturating_add(gsz));
+                    inner.db.execute(
+                        "DELETE FROM prefix_cache WHERE prefix_hash = ?1",
+                        params![prefix_hash],
+                    )?;
+                }
             }
-            let ksz = std::fs::metadata(&kv_path).map(|m| m.len()).unwrap_or(0);
-            unlink_quiet(Some(&kv_path));
-            usage = usage.saturating_sub(ksz);
-            inner
-                .db
-                .execute("DELETE FROM responses WHERE branch_id = ?1", params![bid])?;
-            inner
-                .db
-                .execute("DELETE FROM branches WHERE branch_id = ?1", params![bid])?;
         }
         Ok(())
     }

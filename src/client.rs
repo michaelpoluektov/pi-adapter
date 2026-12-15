@@ -7,6 +7,7 @@ use http::{Method, Request, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -39,7 +40,7 @@ impl std::fmt::Display for LeaseError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientToolCall {
     pub fc_id: String,
     pub call_id: String,
@@ -247,6 +248,23 @@ impl DaemonClient {
             Duration::from_millis(250),
         )
         .await
+    }
+
+    /// Pre-warm slot 0 with the deterministic system-prompt + tools prefix (`POST /v1/responses/warmup`).
+    pub async fn warmup_prefix(&self, payload: &Value) -> Result<Value, String> {
+        let (status, body) = self
+            .request_json(
+                Method::POST,
+                "/responses/warmup",
+                Some(payload),
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|e| format!("Warmup request failed: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("Warmup failed (HTTP {status}): {body}"));
+        }
+        Ok(body)
     }
 
     /// Background subscriber for `GET /v1/engine/progress` SSE stream.

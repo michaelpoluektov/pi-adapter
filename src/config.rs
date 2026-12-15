@@ -34,6 +34,20 @@ pub fn default_weights_dir() -> PathBuf {
     )
 }
 
+pub fn default_sessions_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CHARDX_SESSIONS_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    xdg_dir(
+        "XDG_DATA_HOME",
+        "chardx/sessions",
+        ".local/share/chardx/sessions",
+        "/tmp/chardx-sessions",
+    )
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "chardx",
@@ -53,12 +67,31 @@ pub struct Cli {
 pub enum Commands {
     /// Launch interactive coding-agent TUI (default)
     Chat(ChatArgs),
+    /// Resume a saved conversation for the current directory (or --all)
+    Resume(ResumeArgs),
     /// Run the local stateful OpenAI Responses API daemon (`qwen4-harness` compatible)
     #[command(alias = "serve")]
     Daemon(Box<DaemonArgs>),
     /// Download and SHA-256 verify Qwen4 Strata weights and tokenizer
     #[command(name = "download-weights")]
     DownloadWeights(DownloadArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ResumeArgs {
+    /// List sessions from all directories instead of only the current working directory
+    #[arg(long, default_value_t = false)]
+    pub all: bool,
+
+    /// Immediately resume the most recent matching session without prompting
+    #[arg(long, default_value_t = false)]
+    pub last: bool,
+
+    /// Optional session ID (or unique prefix) to resume directly
+    pub session: Option<String>,
+
+    #[command(flatten)]
+    pub chat: ChatArgs,
 }
 
 #[derive(Debug, Clone, Args)]

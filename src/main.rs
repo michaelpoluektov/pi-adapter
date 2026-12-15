@@ -228,6 +228,7 @@ async fn main() {
             Some(Commands::Daemon(d)) => run_daemon(*d).await,
             Some(Commands::DownloadWeights(d)) => run_download_weights(d).await,
             Some(Commands::Chat(c)) => chardx::tui::run_tui(c).await,
+            Some(Commands::Resume(r)) => chardx::tui::run_resume(r).await,
             None => chardx::tui::run_tui(cli.chat).await,
         }
     };

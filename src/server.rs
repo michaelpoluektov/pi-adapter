@@ -29,6 +29,7 @@ pub fn build_router(service: Arc<ResponsesService>) -> Router {
         .route("/v1/engine/leases/{client_id}", delete(handle_release_lease))
         .route("/v1/engine/unload", post(handle_unload_engine))
         .route("/v1/responses", post(handle_create_response))
+        .route("/v1/responses/warmup", post(handle_warmup_prefix))
         .route(
             "/v1/responses/{response_id}",
             get(handle_get_response)
@@ -207,6 +208,17 @@ async fn handle_release_lease(
 
 async fn handle_unload_engine(State(svc): State<Arc<ResponsesService>>) -> Response {
     blocking_json(move || Ok(svc.unload_engine())).await
+}
+
+async fn handle_warmup_prefix(
+    State(svc): State<Arc<ResponsesService>>,
+    body_bytes: Bytes,
+) -> Response {
+    let body = match parse_json_body(&body_bytes) {
+        Ok(b) => b,
+        Err(e) => return api_error_response(e),
+    };
+    blocking_json(move || svc.warmup_prefix(&body)).await
 }
 
 async fn handle_get_response(

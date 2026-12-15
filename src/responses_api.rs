@@ -11,9 +11,12 @@ use crate::manager::{
 };
 use crate::qwen4_format::{
     DEFAULT_MAX_TOOL_OUTPUT_TOKENS, ParsedToolCall, Qwen4StreamParser, StreamEvent,
-    TempImageFiles, encode_delta_prompt, encode_full_prompt, normalize_effort,
+    TempImageFiles, encode_delta_prompt, encode_full_prompt_split, encode_system_prefix,
+    normalize_effort,
 };
-use crate::state_store::{CommitParams, StateStore, StoreError};
+use crate::state_store::{
+    CommitParams, PrefixPrepare, StateStore, StoreError, hash_prefix_tokens,
+};
 use crate::tokenizer::Qwen4Tokenizer;
 use crate::util::{rand_hex, round1, round2};
 
@@ -317,6 +320,135 @@ impl ResponsesService {
         self.store.delete_response(response_id).unwrap_or(false)
     }
 
+    pub fn warmup_prefix(&self, body: &Value) -> Result<Value, ApiError> {
+        let Some(obj) = body.as_object() else {
+            return Err(ApiError::new(
+                400,
+                "Request body must be a JSON object",
+                "invalid_request_error",
+            ));
+        };
+
+        let instructions = match obj.get("instructions") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(ApiError::new(
+                    400,
+                    "`instructions` must be a string",
+                    "invalid_request_error",
+                ));
+            }
+        };
+        let raw_input = obj.get("input");
+        let tools = match obj.get("tools") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) => Some(arr.as_slice()),
+            Some(_) => {
+                return Err(ApiError::new(
+                    400,
+                    "`tools` must be a list",
+                    "invalid_request_error",
+                ));
+            }
+        };
+        let effort = normalize_effort(obj.get("reasoning"), &self.cfg.default_effort);
+
+        // Background warmup must never trigger a model load or 507 insufficient_memory error.
+        if let Some(mgr) = &self.manager
+            && !mgr.is_loaded()
+        {
+            return Ok(json!({
+                "status": "skipped",
+                "reason": "engine_not_loaded",
+            }));
+        }
+
+        let mut img_temps = TempImageFiles::default();
+        let (prefix_tokens, prefix_images) = encode_system_prefix(
+            &self.tok,
+            instructions,
+            raw_input,
+            tools,
+            &effort,
+            &mut img_temps,
+        )
+        .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
+
+        if prefix_tokens.is_empty() || !prefix_images.is_empty() {
+            return Ok(json!({
+                "status": "skipped",
+                "reason": "uncacheable_prefix",
+            }));
+        }
+
+        let max_ctx = self.engine.info().max_ctx;
+        if prefix_tokens.len() >= max_ctx {
+            return Err(ApiError::new(
+                400,
+                format!(
+                    "Prefix length {} exceeds max_ctx {}",
+                    prefix_tokens.len(),
+                    max_ctx
+                ),
+                "context_length_exceeded",
+            ));
+        }
+
+        let prefix_hash = hash_prefix_tokens(&prefix_tokens);
+
+        let _exec_guard = self.exec_lock.lock().unwrap();
+        if let Some(mgr) = &self.manager
+            && !mgr.is_loaded()
+        {
+            return Ok(json!({
+                "status": "skipped",
+                "reason": "engine_not_loaded",
+            }));
+        }
+
+        let warm_res = match self.store.warmup_prefix_slot(&prefix_hash) {
+            Ok(Some(pos)) => Ok(json!({
+                "status": "warm",
+                "prefix_hash": prefix_hash,
+                "cached": true,
+                "prefix_tokens": pos,
+            })),
+            Ok(None) => {
+                let pf = match self.engine.prefill(0, &prefix_tokens, &[], None, None) {
+                    Ok(pf) => pf,
+                    Err(exc) => {
+                        self.store.invalidate_hot_slot();
+                        return Err(engine_err_to_api(exc));
+                    }
+                };
+                if let Err(e) = self.store.save_prefix_checkpoint(&prefix_hash, pf.pos, true) {
+                    self.store.invalidate_hot_slot();
+                    return Err(match e {
+                        StoreError::Engine(exc) => engine_err_to_api(exc),
+                        other => ApiError::new(500, other.to_string(), "internal_error"),
+                    });
+                }
+                Ok(json!({
+                    "status": "warm",
+                    "prefix_hash": prefix_hash,
+                    "cached": false,
+                    "prefix_tokens": pf.pos,
+                }))
+            }
+            Err(StoreError::Engine(e)) => {
+                self.store.invalidate_hot_slot();
+                Err(engine_err_to_api(e))
+            }
+            Err(e) => Err(ApiError::new(500, e.to_string(), "internal_error")),
+        };
+
+        if let Some(mgr) = &self.manager {
+            mgr.mark_activity_done();
+        }
+        warm_res
+    }
+
     pub fn create_response(
         &self,
         body: &Value,
@@ -472,57 +604,179 @@ impl ResponsesService {
         mut emitter: SseEmitter<'_>,
         abort: Option<&Arc<AtomicBool>>,
     ) -> Result<Value, ApiError> {
-        // 1. Restore or reset slot 0 via StateStore
-        let (parent, branch_id) = match self.store.prepare_for_request(prev_id) {
-            Ok(v) => v,
-            Err(StoreError::NotFound(msg)) => {
-                return Err(ApiError::new(404, msg, "previous_response_not_found"));
-            }
-            Err(StoreError::Engine(e)) => {
-                self.store.invalidate_hot_slot();
-                return Err(engine_err_to_api(e));
-            }
-            Err(e) => {
-                return Err(ApiError::new(500, e.to_string(), "internal_error"));
-            }
-        };
-
-        // 2. Encode prompt (full initial vs pure delta); temp image files created lazily only if needed
+        // 1 & 2. Encode prompt and prepare slot 0 via StateStore (delta resume vs prefix-cached fresh turn)
         let mut img_temps = TempImageFiles::default();
-        let (enc, cached_tokens) = match &parent {
-            None => {
-                let enc = encode_full_prompt(
-                    &self.tok,
-                    instructions,
-                    raw_input,
-                    tools,
-                    effort,
-                    &mut img_temps,
-                    self.cfg.max_tool_output_tokens,
-                )
-                .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
-                (enc, 0usize)
+        let max_ctx = self.engine.info().max_ctx;
+
+        enum PrefillPlan {
+            Single {
+                token_ids: Vec<u32>,
+                images: Vec<String>,
+            },
+            PrefixMiss {
+                prefix_hash: String,
+                prefix_ids: Vec<u32>,
+                suffix_ids: Vec<u32>,
+                suffix_images: Vec<String>,
+            },
+        }
+
+        let (
+            parent,
+            branch_id,
+            cached_tokens,
+            effective_effort,
+            truncated_tool_outputs,
+            prefill_plan,
+            prompt_tokens_for_commit,
+        ) = if let Some(pid) = prev_id {
+            let (parent, branch_id) = match self.store.prepare_for_request(Some(pid)) {
+                Ok(v) => v,
+                Err(StoreError::NotFound(msg)) => {
+                    return Err(ApiError::new(404, msg, "previous_response_not_found"));
+                }
+                Err(StoreError::Engine(e)) => {
+                    self.store.invalidate_hot_slot();
+                    return Err(engine_err_to_api(e));
+                }
+                Err(e) => {
+                    return Err(ApiError::new(500, e.to_string(), "internal_error"));
+                }
+            };
+            let p = parent.as_ref().expect("parent must exist when prev_id is Some");
+            let eff = if effort.is_empty() {
+                p.effort.as_str()
+            } else {
+                effort
+            };
+            let enc = encode_delta_prompt(
+                &self.tok,
+                raw_input,
+                eff,
+                p.ended_with_im_end,
+                &mut img_temps,
+                self.cfg.max_tool_output_tokens,
+            )
+            .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
+
+            let cached = p.pos;
+            let commit_toks = enc.token_ids.clone();
+            (
+                parent,
+                branch_id,
+                cached,
+                enc.effort,
+                enc.truncated_tool_outputs,
+                PrefillPlan::Single {
+                    token_ids: enc.token_ids,
+                    images: enc.images,
+                },
+                commit_toks,
+            )
+        } else {
+            let split = encode_full_prompt_split(
+                &self.tok,
+                instructions,
+                raw_input,
+                tools,
+                effort,
+                &mut img_temps,
+                self.cfg.max_tool_output_tokens,
+            )
+            .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
+
+            let total_prompt_len = split.prefix_token_ids.len() + split.suffix_token_ids.len();
+            if total_prompt_len == 0 {
+                return Err(ApiError::new(
+                    400,
+                    "Encoded prompt is empty",
+                    "invalid_request_error",
+                ));
             }
-            Some(p) => {
-                let eff = if effort.is_empty() {
-                    p.effort.as_str()
-                } else {
-                    effort
+            if total_prompt_len >= max_ctx {
+                return Err(ApiError::new(
+                    400,
+                    format!(
+                        "Context length exceeded (0 cached + {total_prompt_len} new >= max_ctx {max_ctx})"
+                    ),
+                    "context_length_exceeded",
+                ));
+            }
+
+            let mut commit_toks = Vec::with_capacity(total_prompt_len);
+            commit_toks.extend_from_slice(&split.prefix_token_ids);
+            commit_toks.extend_from_slice(&split.suffix_token_ids);
+
+            if !split.prefix_token_ids.is_empty() && split.prefix_images.is_empty() {
+                let prefix_hash = hash_prefix_tokens(&split.prefix_token_ids);
+                let prep = match self.store.prepare_for_prefix(&prefix_hash) {
+                    Ok(v) => v,
+                    Err(StoreError::Engine(e)) => {
+                        self.store.invalidate_hot_slot();
+                        return Err(engine_err_to_api(e));
+                    }
+                    Err(e) => {
+                        return Err(ApiError::new(500, e.to_string(), "internal_error"));
+                    }
                 };
-                let enc = encode_delta_prompt(
-                    &self.tok,
-                    raw_input,
-                    eff,
-                    p.ended_with_im_end,
-                    &mut img_temps,
-                    self.cfg.max_tool_output_tokens,
+                match prep {
+                    PrefixPrepare::Hot { branch_id, pos }
+                    | PrefixPrepare::Loaded { branch_id, pos } => (
+                        None,
+                        branch_id,
+                        pos,
+                        split.effort,
+                        split.truncated_tool_outputs,
+                        PrefillPlan::Single {
+                            token_ids: split.suffix_token_ids,
+                            images: split.suffix_images,
+                        },
+                        commit_toks,
+                    ),
+                    PrefixPrepare::Miss { branch_id } => (
+                        None,
+                        branch_id,
+                        0usize,
+                        split.effort,
+                        split.truncated_tool_outputs,
+                        PrefillPlan::PrefixMiss {
+                            prefix_hash,
+                            prefix_ids: split.prefix_token_ids,
+                            suffix_ids: split.suffix_token_ids,
+                            suffix_images: split.suffix_images,
+                        },
+                        commit_toks,
+                    ),
+                }
+            } else {
+                let (_, branch_id) = match self.store.prepare_for_request(None) {
+                    Ok(v) => v,
+                    Err(StoreError::Engine(e)) => {
+                        self.store.invalidate_hot_slot();
+                        return Err(engine_err_to_api(e));
+                    }
+                    Err(e) => {
+                        return Err(ApiError::new(500, e.to_string(), "internal_error"));
+                    }
+                };
+                let mut all_images = split.prefix_images;
+                all_images.extend(split.suffix_images);
+                (
+                    None,
+                    branch_id,
+                    0usize,
+                    split.effort,
+                    split.truncated_tool_outputs,
+                    PrefillPlan::Single {
+                        token_ids: commit_toks.clone(),
+                        images: all_images,
+                    },
+                    commit_toks,
                 )
-                .map_err(|e| ApiError::new(400, e, "invalid_request_error"))?;
-                (enc, p.pos)
             }
         };
 
-        for ev in &enc.truncated_tool_outputs {
+        for ev in &truncated_tool_outputs {
             log::info!(
                 "Capped tool output on {resp_id}: {} -> {} tokens (limit={})",
                 ev.original_tokens,
@@ -531,7 +785,16 @@ impl ResponsesService {
             );
         }
 
-        if enc.token_ids.is_empty() {
+        let prompt_new_tokens = match &prefill_plan {
+            PrefillPlan::Single { token_ids, .. } => token_ids.len(),
+            PrefillPlan::PrefixMiss {
+                prefix_ids,
+                suffix_ids,
+                ..
+            } => prefix_ids.len() + suffix_ids.len(),
+        };
+
+        if prompt_new_tokens == 0 {
             return Err(ApiError::new(
                 400,
                 "Encoded prompt is empty",
@@ -539,15 +802,11 @@ impl ResponsesService {
             ));
         }
 
-        let max_ctx = self.engine.info().max_ctx;
-        if cached_tokens + enc.token_ids.len() >= max_ctx {
+        if cached_tokens + prompt_new_tokens >= max_ctx {
             return Err(ApiError::new(
                 400,
                 format!(
-                    "Context length exceeded ({} cached + {} new >= max_ctx {})",
-                    cached_tokens,
-                    enc.token_ids.len(),
-                    max_ctx
+                    "Context length exceeded ({cached_tokens} cached + {prompt_new_tokens} new >= max_ctx {max_ctx})"
                 ),
                 "context_length_exceeded",
             ));
@@ -566,7 +825,6 @@ impl ResponsesService {
         emitter.emit("response.created", json!({ "response": base_resp }));
         emitter.emit("response.in_progress", json!({ "response": base_resp }));
 
-        let prompt_new_tokens = enc.token_ids.len();
         let mut live = LiveMetricsSnapshot {
             generating: true,
             phase: "prefill".to_string(),
@@ -583,25 +841,108 @@ impl ResponsesService {
         // 3. Run PREFILL on slot 0 (with live chunk progress telemetry)
         let pf = {
             let mgr_opt = self.manager.clone();
-            let mut on_pp = |pp: crate::engine::PrefillProgress| {
-                live.phase = "prefill".to_string();
-                live.used_tokens = cached_tokens + pp.done;
-                live.prefill_done = pp.done;
-                live.prefill_total = pp.total;
-                live.prefill_tps = round1(pp.tps);
-                if let Some(mgr) = &mgr_opt {
-                    mgr.update_metrics(|m| *m = live.clone());
+            match &prefill_plan {
+                PrefillPlan::Single { token_ids, images } => {
+                    let mut on_pp = |pp: crate::engine::PrefillProgress| {
+                        live.phase = "prefill".to_string();
+                        live.used_tokens = cached_tokens + pp.done;
+                        live.prefill_done = pp.done;
+                        live.prefill_total = pp.total;
+                        live.prefill_tps = round1(pp.tps);
+                        if let Some(mgr) = &mgr_opt {
+                            mgr.update_metrics(|m| *m = live.clone());
+                        }
+                        emitter.emit_metrics(&live, None);
+                    };
+                    match self
+                        .engine
+                        .prefill(0, token_ids, images, Some(&mut on_pp), abort)
+                    {
+                        Ok(pf) => pf,
+                        Err(exc) => {
+                            self.store.invalidate_hot_slot();
+                            return Err(engine_err_to_api(exc));
+                        }
+                    }
                 }
-                emitter.emit_metrics(&live, None);
-            };
-            match self
-                .engine
-                .prefill(0, &enc.token_ids, &enc.images, Some(&mut on_pp), abort)
-            {
-                Ok(pf) => pf,
-                Err(exc) => {
-                    self.store.invalidate_hot_slot();
-                    return Err(engine_err_to_api(exc));
+                PrefillPlan::PrefixMiss {
+                    prefix_hash,
+                    prefix_ids,
+                    suffix_ids,
+                    suffix_images,
+                } => {
+                    let prefix_len = prefix_ids.len();
+                    let pf_prefix = {
+                        let mut on_pp = |pp: crate::engine::PrefillProgress| {
+                            live.phase = "prefill".to_string();
+                            live.used_tokens = pp.done;
+                            live.prefill_done = pp.done;
+                            live.prefill_total = prompt_new_tokens;
+                            live.prefill_tps = round1(pp.tps);
+                            if let Some(mgr) = &mgr_opt {
+                                mgr.update_metrics(|m| *m = live.clone());
+                            }
+                            emitter.emit_metrics(&live, None);
+                        };
+                        match self
+                            .engine
+                            .prefill(0, prefix_ids, &[], Some(&mut on_pp), abort)
+                        {
+                            Ok(pf) => pf,
+                            Err(exc) => {
+                                self.store.invalidate_hot_slot();
+                                return Err(engine_err_to_api(exc));
+                            }
+                        }
+                    };
+
+                    if let Err(e) =
+                        self.store
+                            .save_prefix_checkpoint(prefix_hash, pf_prefix.pos, false)
+                    {
+                        log::warn!("Failed to save system prefix checkpoint {prefix_hash}: {e}");
+                    }
+
+                    if abort.is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed)) {
+                        self.store.invalidate_hot_slot();
+                        return Err(ApiError::new(500, "Prefill cancelled", "cancelled"));
+                    }
+
+                    let pf_suffix = {
+                        let mut on_pp = |pp: crate::engine::PrefillProgress| {
+                            live.phase = "prefill".to_string();
+                            live.used_tokens = prefix_len + pp.done;
+                            live.prefill_done = prefix_len + pp.done;
+                            live.prefill_total = prompt_new_tokens;
+                            live.prefill_tps = round1(pp.tps);
+                            if let Some(mgr) = &mgr_opt {
+                                mgr.update_metrics(|m| *m = live.clone());
+                            }
+                            emitter.emit_metrics(&live, None);
+                        };
+                        match self.engine.prefill(
+                            0,
+                            suffix_ids,
+                            suffix_images,
+                            Some(&mut on_pp),
+                            abort,
+                        ) {
+                            Ok(pf) => pf,
+                            Err(exc) => {
+                                self.store.invalidate_hot_slot();
+                                return Err(engine_err_to_api(exc));
+                            }
+                        }
+                    };
+
+                    let total_ms = pf_prefix.ms + pf_suffix.ms;
+                    let combined_tps =
+                        (prompt_new_tokens as f64) / (total_ms / 1000.0).max(1e-9);
+                    crate::engine::PrefillResult {
+                        pos: pf_suffix.pos,
+                        ms: total_ms,
+                        tps: combined_tps,
+                    }
                 }
             }
         };
@@ -618,7 +959,8 @@ impl ResponsesService {
         }
 
         // 4. Streaming DECODE + OpenAI Responses SSE state machine + smooth live TPS telemetry
-        let mut parser = Qwen4StreamParser::new(self.tok.clone(), enc.effort != "off", tools);
+        let mut parser =
+            Qwen4StreamParser::new(self.tok.clone(), effective_effort != "off", tools);
         let mut state = SseTurnState::new();
         let decode_t0 = Instant::now();
         let mut token_times: VecDeque<Instant> = VecDeque::with_capacity(64);
@@ -701,7 +1043,7 @@ impl ResponsesService {
             other => ("failed", json!({ "reason": other })),
         };
 
-        let total_input_tokens = cached_tokens + enc.token_ids.len();
+        let total_input_tokens = cached_tokens + prompt_new_tokens;
         let output_tokens = dec.tokens.len();
 
         let final_resp = json!({
@@ -742,8 +1084,9 @@ impl ResponsesService {
 
         // 5. Commit DAG node & apply checkpoint policy
         if store_flag && dec.finish_reason != "oom" && dec.finish_reason != "nonfinite" {
-            let mut turn_delta_tokens = Vec::with_capacity(enc.token_ids.len() + dec.tokens.len());
-            turn_delta_tokens.extend_from_slice(&enc.token_ids);
+            let mut turn_delta_tokens =
+                Vec::with_capacity(prompt_tokens_for_commit.len() + dec.tokens.len());
+            turn_delta_tokens.extend_from_slice(&prompt_tokens_for_commit);
             turn_delta_tokens.extend_from_slice(&dec.tokens);
             let commit_res = self.store.commit_response(CommitParams {
                 response_id: resp_id,
@@ -752,7 +1095,7 @@ impl ResponsesService {
                 pos: final_pos,
                 ended_with_im_end,
                 delta_tokens: &turn_delta_tokens,
-                effort: &enc.effort,
+                effort: &effective_effort,
                 has_tool_calls: !state.tool_calls_seen.is_empty(),
                 response_json: &final_resp,
             });

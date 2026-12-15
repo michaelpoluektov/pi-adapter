@@ -1,21 +1,28 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client::ClientToolCall;
 use crate::qwen4_format::DEFAULT_MAX_TOOL_OUTPUT_TOKENS;
+use crate::tui::session_store::{
+    SESSION_FORMAT_VERSION, SavedSession, now_unix_secs, session_title,
+};
 use crate::util::new_uuid_v4;
 
 pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
     Info,
     Warning,
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEntry {
     User {
         text: String,
@@ -98,6 +105,82 @@ impl SessionState {
     pub fn reset(&mut self) {
         self.session_id = new_uuid_v4();
         self.entries.clear();
+    }
+
+    pub fn from_saved(
+        saved: SavedSession,
+        fallback_model_id: &str,
+        context_window: usize,
+        max_tokens: usize,
+        system_prompt: String,
+        tools: Vec<Value>,
+    ) -> Self {
+        let model_id = if saved.model_id.trim().is_empty() {
+            fallback_model_id.to_string()
+        } else {
+            saved.model_id
+        };
+        let thinking_level = if saved.thinking_level.trim().is_empty() {
+            "medium".to_string()
+        } else {
+            saved.thinking_level
+        };
+        Self {
+            session_id: saved.session_id,
+            model_id,
+            context_window,
+            max_tokens,
+            max_tool_output_tokens: DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
+            thinking_level,
+            system_prompt,
+            tools,
+            entries: saved.entries,
+        }
+    }
+
+    pub fn to_saved(&self, cwd: &Path, tools: &[String], created_at: u64) -> SavedSession {
+        let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let now = now_unix_secs();
+        SavedSession {
+            version: SESSION_FORMAT_VERSION,
+            session_id: self.session_id.clone(),
+            cwd: canon_cwd.to_string_lossy().into_owned(),
+            model_id: self.model_id.clone(),
+            thinking_level: self.thinking_level.clone(),
+            tools: tools.to_vec(),
+            created_at: if created_at > 0 { created_at } else { now },
+            updated_at: now,
+            title: session_title(&self.entries),
+            latest_response_id: self.latest_response_id().map(str::to_string),
+            entries: self.entries.clone(),
+        }
+    }
+
+    /// Build a `POST /v1/responses/warmup` payload matching the exact system prompt, tools,
+    /// and reasoning effort used by `build_request_payload`.
+    pub fn build_warmup_payload(&self) -> Value {
+        let clamped_effort = clamp_thinking_level(&self.thinking_level);
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), Value::String(self.model_id.clone()));
+        body.insert(
+            "input".into(),
+            json!([{
+                "role": "developer",
+                "content": self.system_prompt,
+            }]),
+        );
+        if !self.tools.is_empty() {
+            body.insert("tools".into(), Value::Array(self.tools.clone()));
+        }
+        if clamped_effort == "off" {
+            body.insert("reasoning".into(), json!({ "effort": "none" }));
+        } else {
+            body.insert(
+                "reasoning".into(),
+                json!({ "effort": clamped_effort, "summary": "auto" }),
+            );
+        }
+        Value::Object(body)
     }
 
     /// Find the most recent valid assistant `response_id` strictly after any `Compaction` boundary

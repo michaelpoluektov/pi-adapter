@@ -420,7 +420,7 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
     assert_eq!(r1["usage"]["input_tokens_details"]["cached_tokens"], 0);
     assert!(r1["metadata"]["used_tokens"].as_u64().unwrap() > 0);
     assert_eq!(r1["metadata"]["max_ctx"].as_u64().unwrap(), 8192);
-    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(_, _))));
+    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(&r1_id))));
 
     // Turn 2 (hot continuation with oversized 4,000-byte function_call_output):
     // zero GDN_LOAD, enforces max_tool_output_tokens cap, flushes on user end_turn

@@ -690,18 +690,27 @@ pub struct EncodedPrompt {
     pub truncated_tool_outputs: Vec<ToolTruncationEvent>,
 }
 
-pub fn encode_full_prompt(
+#[derive(Debug, Clone)]
+pub struct SplitEncodedPrompt {
+    pub prefix_token_ids: Vec<u32>,
+    pub suffix_token_ids: Vec<u32>,
+    pub prefix_images: Vec<String>,
+    pub suffix_images: Vec<String>,
+    pub effort: String,
+    pub truncated_tool_outputs: Vec<ToolTruncationEvent>,
+}
+
+fn encode_prefix_header_and_system_turns(
     tok: &Qwen4Tokenizer,
     instructions: Option<&str>,
-    raw_input: Option<&Value>,
+    leading_system_turns: &[Turn],
     tools: Option<&[Value]>,
     effort: &str,
     temp_files: &mut TempImageFiles,
-    max_tool_output_tokens: usize,
-) -> Result<EncodedPrompt, String> {
-    let mut images = Vec::new();
-    let mut ids = Vec::new();
-    let mut truncated_tool_outputs = Vec::new();
+) -> Result<(Vec<u32>, Vec<String>), String> {
+    let mut prefix_ids = Vec::new();
+    let mut prefix_images = Vec::new();
+    let mut unused_truncations = Vec::new();
 
     // 1. Mandatory Qwen4 header system block (reasoning effort + tools)
     let mut header = format!("Reasoning effort is set to {effort}.");
@@ -711,42 +720,142 @@ pub fn encode_full_prompt(
         header.push_str("\n\n");
         header.push_str(&render_tools_block(ts));
     }
-    ids.push(tok.id_im_start());
-    ids.extend(tok.encode_data(&format!("system\n{header}")));
-    ids.push(tok.id_im_end());
-    ids.extend(tok.encode_data("\n"));
+    prefix_ids.push(tok.id_im_start());
+    prefix_ids.extend(tok.encode_data(&format!("system\n{header}")));
+    prefix_ids.push(tok.id_im_end());
+    prefix_ids.extend(tok.encode_data("\n"));
 
     // 2. Optional top-level `instructions`
     if let Some(inst) = instructions
         && !inst.is_empty()
     {
-        ids.push(tok.id_im_start());
-        ids.extend(tok.encode_data("system\n"));
-        ids.extend(tok.encode_data(inst));
-        ids.push(tok.id_im_end());
-        ids.extend(tok.encode_data("\n"));
+        prefix_ids.push(tok.id_im_start());
+        prefix_ids.extend(tok.encode_data("system\n"));
+        prefix_ids.extend(tok.encode_data(inst));
+        prefix_ids.push(tok.id_im_end());
+        prefix_ids.extend(tok.encode_data("\n"));
     }
 
-    // 3. Turns from `input`
-    let turns = responses_items_to_turns(raw_input)?;
+    // 3. Leading `role: system|developer` turns from `input` (never `Turn::Tool`)
     encode_turns(
         tok,
-        &turns,
-        max_tool_output_tokens,
-        &mut images,
+        leading_system_turns,
+        0,
+        &mut prefix_images,
         temp_files,
-        &mut ids,
+        &mut prefix_ids,
+        &mut unused_truncations,
+    )?;
+
+    Ok((prefix_ids, prefix_images))
+}
+
+/// Compile ONLY the deterministic leading system prefix block (reasoning effort header, `<tools>`,
+/// top-level `instructions`, and any initial `role: system|developer` items from `raw_input`).
+/// Guaranteed to produce byte-for-byte identical tokens to `encode_full_prompt_split`'s prefix.
+pub fn encode_system_prefix(
+    tok: &Qwen4Tokenizer,
+    instructions: Option<&str>,
+    raw_input: Option<&Value>,
+    tools: Option<&[Value]>,
+    effort: &str,
+    temp_files: &mut TempImageFiles,
+) -> Result<(Vec<u32>, Vec<String>), String> {
+    let turns = responses_items_to_turns(raw_input)?;
+    let prefix_turn_count = turns
+        .iter()
+        .take_while(|t| matches!(t, Turn::System(_)))
+        .count();
+    encode_prefix_header_and_system_turns(
+        tok,
+        instructions,
+        &turns[..prefix_turn_count],
+        tools,
+        effort,
+        temp_files,
+    )
+}
+
+/// Compile a full prompt split into its cacheable leading system prefix and remaining turn suffix.
+/// Concatenating `prefix_token_ids + suffix_token_ids` and `prefix_images + suffix_images` is
+/// guaranteed to equal `encode_full_prompt`.
+pub fn encode_full_prompt_split(
+    tok: &Qwen4Tokenizer,
+    instructions: Option<&str>,
+    raw_input: Option<&Value>,
+    tools: Option<&[Value]>,
+    effort: &str,
+    temp_files: &mut TempImageFiles,
+    max_tool_output_tokens: usize,
+) -> Result<SplitEncodedPrompt, String> {
+    let turns = responses_items_to_turns(raw_input)?;
+    let prefix_turn_count = turns
+        .iter()
+        .take_while(|t| matches!(t, Turn::System(_)))
+        .count();
+    let mut truncated_tool_outputs = Vec::new();
+
+    let (prefix_token_ids, prefix_images) = encode_prefix_header_and_system_turns(
+        tok,
+        instructions,
+        &turns[..prefix_turn_count],
+        tools,
+        effort,
+        temp_files,
+    )?;
+
+    let mut suffix_token_ids = Vec::new();
+    let mut suffix_images = Vec::new();
+
+    encode_turns(
+        tok,
+        &turns[prefix_turn_count..],
+        max_tool_output_tokens,
+        &mut suffix_images,
+        temp_files,
+        &mut suffix_token_ids,
         &mut truncated_tool_outputs,
     )?;
 
     // 4. Generation prompt
-    encode_generation_prompt(tok, effort, &mut ids);
+    encode_generation_prompt(tok, effort, &mut suffix_token_ids);
 
-    Ok(EncodedPrompt {
-        token_ids: ids,
-        images,
+    Ok(SplitEncodedPrompt {
+        prefix_token_ids,
+        suffix_token_ids,
+        prefix_images,
+        suffix_images,
         effort: effort.to_string(),
         truncated_tool_outputs,
+    })
+}
+
+pub fn encode_full_prompt(
+    tok: &Qwen4Tokenizer,
+    instructions: Option<&str>,
+    raw_input: Option<&Value>,
+    tools: Option<&[Value]>,
+    effort: &str,
+    temp_files: &mut TempImageFiles,
+    max_tool_output_tokens: usize,
+) -> Result<EncodedPrompt, String> {
+    let mut split = encode_full_prompt_split(
+        tok,
+        instructions,
+        raw_input,
+        tools,
+        effort,
+        temp_files,
+        max_tool_output_tokens,
+    )?;
+    split.prefix_token_ids.extend(split.suffix_token_ids);
+    split.prefix_images.extend(split.suffix_images);
+
+    Ok(EncodedPrompt {
+        token_ids: split.prefix_token_ids,
+        images: split.prefix_images,
+        effort: split.effort,
+        truncated_tool_outputs: split.truncated_tool_outputs,
     })
 }
 
@@ -1367,5 +1476,93 @@ mod tests {
             serde_json::from_str::<Value>(&js[0].arguments_json).unwrap(),
             json!({"n": 3})
         );
+    }
+
+    #[test]
+    fn full_prompt_split_equals_full_and_matches_system_prefix() {
+        let tok = Qwen4Tokenizer::mini_byte();
+        let tools = vec![json!({
+            "type": "function",
+            "name": "read",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }
+        })];
+        let input = json!([
+            { "role": "developer", "content": "You are chardx." },
+            { "role": "system", "content": "Extra system rule." },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "Look at this" },
+                    { "type": "input_image", "image_url": "file:///tmp/u.png" }
+                ]
+            },
+            { "role": "system", "content": "Mid-conversation system note stays in suffix" },
+            { "role": "user", "content": "Follow up" }
+        ]);
+
+        for effort in ["off", "low", "high", "xhigh"] {
+            let mut temps1 = TempImageFiles::default();
+            let mut temps2 = TempImageFiles::default();
+            let mut temps3 = TempImageFiles::default();
+
+            let full = encode_full_prompt(
+                &tok,
+                Some("Top instructions"),
+                Some(&input),
+                Some(&tools),
+                effort,
+                &mut temps1,
+                DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
+            )
+            .unwrap();
+            let split = encode_full_prompt_split(
+                &tok,
+                Some("Top instructions"),
+                Some(&input),
+                Some(&tools),
+                effort,
+                &mut temps2,
+                DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
+            )
+            .unwrap();
+            let (sys_only, sys_imgs) = encode_system_prefix(
+                &tok,
+                Some("Top instructions"),
+                Some(&input),
+                Some(&tools),
+                effort,
+                &mut temps3,
+            )
+            .unwrap();
+
+            assert!(!split.prefix_token_ids.is_empty());
+            assert!(!split.suffix_token_ids.is_empty());
+            let mut combined = split.prefix_token_ids.clone();
+            combined.extend_from_slice(&split.suffix_token_ids);
+            assert_eq!(combined, full.token_ids, "effort={effort}");
+
+            let mut combined_imgs = split.prefix_images.clone();
+            combined_imgs.extend(split.suffix_images.clone());
+            assert_eq!(combined_imgs, full.images);
+            assert!(split.prefix_images.is_empty());
+            assert_eq!(split.suffix_images, vec!["/tmp/u.png".to_string()]);
+
+            assert_eq!(sys_only, split.prefix_token_ids);
+            assert_eq!(sys_imgs, split.prefix_images);
+
+            let prefix_decoded = tok.decode(&split.prefix_token_ids, false);
+            assert!(prefix_decoded.contains("You are chardx."));
+            assert!(prefix_decoded.contains("Extra system rule."));
+            assert!(!prefix_decoded.contains("Look at this"));
+            assert!(!prefix_decoded.contains("Mid-conversation system note"));
+
+            let suffix_decoded = tok.decode(&split.suffix_token_ids, false);
+            assert!(suffix_decoded.contains("Look at this"));
+            assert!(suffix_decoded.contains("Mid-conversation system note"));
+        }
     }
 }
