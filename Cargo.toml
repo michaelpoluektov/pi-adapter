@@ -24,12 +24,15 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 ignore = "0.4"
 libc = "0.2"
 log = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.29"
 regex = "1"
 rusqlite = { version = "0.34", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+similar = { version = "3", default-features = false, features = ["text"] }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "process", "macros", "signal"] }
 unicode-normalization = "0.1"

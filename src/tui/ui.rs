@@ -4,10 +4,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use serde_json::Value;
 
-use crate::client::ClientMetrics;
+use crate::client::{ClientMetrics, ClientToolCall};
 use crate::manager::{LoadProgressSnapshot, MemoryCheck};
 use crate::tools::gate::ApprovalPrompt;
+use crate::tui::render::{highlight_bash, render_approval_message, render_diff, render_markdown};
 use crate::tui::session::{NoticeLevel, SessionEntry};
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -445,6 +447,135 @@ fn push_assistant_text(lines: &mut Vec<Line<'static>>, text: &str, spinner: Opti
         None => "◆ Assistant".to_string(),
     };
     lines.push(Line::from(Span::styled(hdr, fg_bold(Color::Green))));
+    let md_lines = render_markdown(text, "  ");
+    if md_lines.is_empty() {
+        push_indented(lines, "  ", text, fg(Color::Reset));
+    } else {
+        lines.extend(md_lines);
+    }
+}
+
+fn extract_edit_pair(val: &Value) -> Option<(String, String)> {
+    let old_t = val
+        .get("oldText")
+        .or_else(|| val.get("old_string"))
+        .and_then(|v| v.as_str())?;
+    let new_t = val
+        .get("newText")
+        .or_else(|| val.get("new_string"))
+        .and_then(|v| v.as_str())?;
+    Some((old_t.to_string(), new_t.to_string()))
+}
+
+fn extract_edit_preview(args: &Value) -> Option<(String, String, String, usize)> {
+    let path = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    if let Some(edits_val) = args.get("edits") {
+        let parsed_owned;
+        let resolved = if let Value::String(s) = edits_val {
+            parsed_owned = serde_json::from_str::<Value>(s).ok();
+            parsed_owned.as_ref().unwrap_or(edits_val)
+        } else {
+            edits_val
+        };
+        match resolved {
+            Value::Array(arr) if !arr.is_empty() => {
+                if let Some((old_t, new_t)) = extract_edit_pair(&arr[0]) {
+                    return Some((path, old_t, new_t, arr.len()));
+                }
+            }
+            Value::Object(_) => {
+                if let Some((old_t, new_t)) = extract_edit_pair(resolved) {
+                    return Some((path, old_t, new_t, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (old_t, new_t) = extract_edit_pair(args)?;
+    Some((path, old_t, new_t, 1))
+}
+
+fn push_tool_call(lines: &mut Vec<Line<'static>>, tc: &ClientToolCall) {
+    if tc.name == "bash"
+        && let Ok(val) = serde_json::from_str::<Value>(&tc.arguments)
+        && let Some(cmd) = val.get("command").and_then(|v| v.as_str())
+        && !cmd.trim().is_empty()
+    {
+        let single_line = cmd
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        let preview = truncate_with_ellipsis(&single_line, 120);
+        let mut spans = vec![Span::styled("$ bash ", fg_bold(Color::Magenta))];
+        spans.extend(highlight_bash(&preview));
+        lines.push(Line::from(spans));
+        return;
+    }
+
+    if tc.name == "edit"
+        && let Ok(val) = serde_json::from_str::<Value>(&tc.arguments)
+        && let Some((path, old_t, new_t, total)) = extract_edit_preview(&val)
+    {
+        let mut hdr_spans = vec![
+            Span::styled("~ edit ", fg_bold(Color::Magenta)),
+            Span::styled(path.clone(), fg(Color::Cyan)),
+        ];
+        if total > 1 {
+            hdr_spans.push(Span::styled(
+                format!(" (+{} more edit(s))", total - 1),
+                fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(hdr_spans));
+        lines.extend(render_diff(&old_t, &new_t, Some(&path), "  ", 6));
+        return;
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} {} ", tool_icon(&tc.name), tc.name),
+            fg_bold(Color::Magenta),
+        ),
+        Span::styled(
+            truncate_with_ellipsis(&tc.arguments, 120),
+            fg(Color::DarkGray),
+        ),
+    ]));
+}
+
+fn push_user_entry(lines: &mut Vec<Line<'static>>, text: &str) {
+    lines.push(Line::from(Span::styled("▸ You", fg_bold(Color::Cyan))));
+    let mut raw_lines = text.lines();
+    if let Some(first) = raw_lines.next()
+        && let Some(cmd) = first.strip_prefix("Ran `").and_then(|s| s.strip_suffix('`'))
+    {
+        let mut cmd_spans = vec![Span::styled("  $ ", fg_bold(Color::Magenta))];
+        cmd_spans.extend(highlight_bash(cmd));
+        lines.push(Line::from(cmd_spans));
+
+        let mut body: Vec<&str> = raw_lines.collect();
+        if body.first().copied() == Some("```") && body.last().copied() == Some("```") && body.len() >= 2 {
+            body = body[1..body.len() - 1].to_vec();
+        }
+        for l in body {
+            let style = if l == "(no output)" {
+                fg(Color::DarkGray)
+            } else {
+                fg(Color::Gray)
+            };
+            lines.push(Line::from(Span::styled(format!("    {l}"), style)));
+        }
+        return;
+    }
     push_indented(lines, "  ", text, fg(Color::Reset));
 }
 
@@ -461,8 +592,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
     for entry in st.entries {
         match entry {
             SessionEntry::User { text } => {
-                lines.push(Line::from(Span::styled("▸ You", fg_bold(Color::Cyan))));
-                push_indented(&mut lines, "  ", text, fg(Color::Reset));
+                push_user_entry(&mut lines, text);
                 lines.push(Line::from(""));
             }
             SessionEntry::Assistant {
@@ -475,16 +605,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
                 push_thinking(&mut lines, reasoning, st.show_thinking, None);
                 push_assistant_text(&mut lines, text, None);
                 for tc in tool_calls {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} {} ", tool_icon(&tc.name), tc.name),
-                            fg_bold(Color::Magenta),
-                        ),
-                        Span::styled(
-                            truncate_with_ellipsis(&tc.arguments, 120),
-                            fg(Color::DarkGray),
-                        ),
-                    ]));
+                    push_tool_call(&mut lines, tc);
                 }
                 if stop_reason == "incomplete" || stop_reason == "aborted" {
                     lines.push(Line::from(Span::styled(
@@ -540,9 +661,28 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
                     NoticeLevel::Warning => ("!", Color::Yellow),
                     NoticeLevel::Error => ("x", Color::Red),
                 };
-                for (i, l) in text.lines().enumerate() {
-                    let p = if i == 0 { format!("{prefix} ") } else { "  ".to_string() };
-                    lines.push(Line::from(Span::styled(format!("{p}{l}"), fg(color))));
+                let mut raw_lines = text.lines();
+                if let Some(first) = raw_lines.next()
+                    && let Some(cmd) = first.strip_prefix("$ ")
+                {
+                    let mut cmd_spans = vec![
+                        Span::styled(format!("{prefix} "), fg(color)),
+                        Span::styled("$ ", fg_bold(Color::Magenta)),
+                    ];
+                    cmd_spans.extend(highlight_bash(cmd));
+                    lines.push(Line::from(cmd_spans));
+                    for l in raw_lines {
+                        lines.push(Line::from(Span::styled(format!("  {l}"), fg(Color::Gray))));
+                    }
+                } else {
+                    for (i, l) in text.lines().enumerate() {
+                        let p = if i == 0 {
+                            format!("{prefix} ")
+                        } else {
+                            "  ".to_string()
+                        };
+                        lines.push(Line::from(Span::styled(format!("{p}{l}"), fg(color))));
+                    }
                 }
                 lines.push(Line::from(""));
             }
@@ -560,10 +700,17 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, st: &UiViewState<'_>) {
         if !st.streaming.text.is_empty() {
             push_assistant_text(&mut lines, &st.streaming.text, Some(spinner));
         } else if let Some(tool) = &st.streaming.active_tool {
-            lines.push(Line::from(Span::styled(
-                format!("{} running {tool} {spinner}", tool_icon(tool)),
-                fg_bold(Color::Magenta),
-            )));
+            if let Some(cmd) = tool.strip_prefix('!') {
+                let mut spans = vec![Span::styled("$ running ", fg_bold(Color::Magenta))];
+                spans.extend(highlight_bash(&truncate_with_ellipsis(cmd, 80)));
+                spans.push(Span::styled(format!(" {spinner}"), fg_bold(Color::Magenta)));
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("{} running {tool} {spinner}", tool_icon(tool)),
+                    fg_bold(Color::Magenta),
+                )));
+            }
         } else if st.streaming.reasoning.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!("{spinner} Generating…"),
@@ -701,7 +848,8 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
             );
         }
         ActiveModal::ApproveTool { prompt } => {
-            let height = (prompt.message.lines().count() as u16 + 7).clamp(9, 22);
+            let body = render_approval_message(prompt);
+            let height = (body.lines.len() as u16 + 6).clamp(9, 26);
             let popup = centered_rect(76, height, area);
             frame.render_widget(Clear, popup);
             let block = bordered_block(Color::Magenta).title(format!(" {} ", prompt.title));
@@ -714,7 +862,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
                 .split(inner);
 
             frame.render_widget(
-                Paragraph::new(prompt.message.as_str())
+                Paragraph::new(body)
                     .style(reset_bg())
                     .wrap(Wrap { trim: false }),
                 rows[0],
