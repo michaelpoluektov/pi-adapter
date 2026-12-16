@@ -12,7 +12,7 @@
 
 - **`chardx daemon` (`chardx serve` / compat binary `qwen4-harness`):**
   - Native Axum HTTP/1.1 + SSE daemon exposing stateful `POST /v1/responses`, `POST /v1/responses/warmup`, `GET`/`HEAD`/`DELETE /v1/responses/{id}`, `GET /v1/models`, `GET /health`, and session-leased engine residency (`GET /v1/engine/status`, `GET /v1/engine/progress` SSE with paused idle polling, `POST /v1/engine/leases`, `DELETE /v1/engine/leases/{client_id}`, `POST /v1/engine/unload`).
-  - **Engine-dictated defaults:** Spawns `qwen4-engine --serve` (direct `/dev/kfd` + HSA AQL zero-ROCm runtime) lazily when a session holds a lease or a request arrives, emitting **zero engine tuning flags** unless explicitly overridden by the user (`--pool-mib`, `--kv`, `--max-ctx`, `--chunk`, `--ple-io`, `--embed-io`, `--lookup`, `--mtp-tree`/`--no-mtp-tree`, `--mtp-max-n`, `--mtp-expert-model`, `--mtp-screen`/`--no-mtp-screen`; legacy static MTP flags `--spec`, `--mtp-conf`, `--lookup-max-t` are removed). Performs a `/proc/meminfo` pre-flight check before loading (returning HTTP `507 insufficient_memory` with exact shortfall details), streams byte-accurate `LOAD_PROGRESS <stage> <done_bytes> <total_bytes>` updates over `/v1/engine/progress` SSE, and flushes dirty KV/GDN checkpoints before unloading after the last lease closes.
+  - **Engine-dictated defaults:** Spawns `qwen4-engine --serve` (direct `/dev/kfd` + HSA AQL zero-ROCm runtime) lazily when a session holds a lease or a request arrives, emitting **zero engine tuning flags** unless explicitly overridden by the user (`--pool-mib`, `--kv`, `--max-ctx`, `--chunk`, `--ple-io`, `--embed-io`, `--lookup`, `--mtp-tree`/`--no-mtp-tree`, `--mtp-max-n`, `--mtp-expert-model`, `--mtp-screen`/`--no-mtp-screen`; legacy static MTP flags `--spec`, `--mtp-conf`, `--lookup-max-t` are removed). Performs a `/proc/meminfo` pre-flight check before loading (self-calibrating from live `MEM_STATS` after load and returning HTTP `507 insufficient_memory` with exact shortfall details), streams byte-accurate `LOAD_PROGRESS <stage> <done_bytes> <total_bytes>` updates over `/v1/engine/progress` SSE, and flushes dirty KV/GDN checkpoints before unloading after the last lease closes.
   - **Phase-dependent sampling defaults:** When the caller omits `temperature`:
     - **Thinking ON (default):** `temp=1.0`, `top_p=0.95`, `top_k=20`, with `post_temp=0.3` outside `</think>` (`<tool_call>` and final response) via `DECODE` phase fields (`post_temp`, `think_start_id`, `think_end_id`, `in_think`, dynamically resolved from `tokenizer.json` with clean fallback if absent).
     - **Thinking OFF (`reasoning.effort=off|none` or `thinking: false`):** `temp=0.7`, `top_p=0.80`, `top_k=20` (no `post_temp`).
@@ -74,7 +74,7 @@ programs.pi-qwen4 = {
 ## Local Build, Tests & Usage
 
 ```bash
-# Run unit and integration tests (69 tests: 49 unit + 20 integration; bounded compile parallelism)
+# Run unit and integration tests (72 tests: 52 unit + 20 integration; bounded compile parallelism)
 CARGO_BUILD_JOBS=2 cargo test
 
 # Build stripped release binary

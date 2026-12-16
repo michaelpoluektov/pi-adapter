@@ -322,7 +322,7 @@ impl EngineLaunchConfig {
                 matches!(self.embed_io.as_deref(), None | Some("auto") | Some("disk"))
                     && self.pool_mib != Some(0);
             if embed_on_disk {
-                mbytes = mbytes.saturating_sub(920 * 1024 * 1024);
+                mbytes = mbytes.saturating_sub(656 * 1024 * 1024);
             }
             total = total.saturating_add(mbytes);
         }
@@ -332,6 +332,33 @@ impl EngineLaunchConfig {
             total = total.saturating_add(meta.len());
         }
         total
+    }
+
+    /// Effective `--parallel` batch slot count parsed from `extra_args` (defaults to `1`).
+    pub fn parallel_slots(&self) -> usize {
+        let mut slots = 1usize;
+        let mut i = 0;
+        while i < self.extra_args.len() {
+            let arg = &self.extra_args[i];
+            if arg == "--parallel" {
+                if let Some(val) = self
+                    .extra_args
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<isize>().ok())
+                {
+                    slots = val.max(1) as usize;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = arg
+                .strip_prefix("--parallel=")
+                .and_then(|s| s.parse::<isize>().ok())
+            {
+                slots = val.max(1) as usize;
+            }
+            i += 1;
+        }
+        slots
     }
 
     /// Stable 16-hex-char fingerprint invalidating disk KV/GDN cache if model or KV format changes.
@@ -1092,5 +1119,41 @@ mod tests {
         assert!(cmd_on.contains("think_start_id=248068"));
         assert!(cmd_on.contains("think_end_id=248069"));
         assert!(cmd_on.contains("in_think=1"));
+    }
+
+    #[test]
+    fn expected_weight_bytes_uses_656mib_embed_and_parses_parallel_slots() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let model = tmp.path().join("Compact-v3.strata");
+        let mtp = tmp.path().join("MTP.strata");
+        std::fs::File::create(&model)
+            .unwrap()
+            .set_len(15_262_613_504)
+            .unwrap();
+        std::fs::File::create(&mtp)
+            .unwrap()
+            .set_len(375_226_368)
+            .unwrap();
+
+        let mut cfg = EngineLaunchConfig::new("qwen4-engine", &model);
+        assert_eq!(
+            cfg.expected_weight_bytes(),
+            15_262_613_504 - 656 * 1024 * 1024
+        );
+        cfg.mtp_path = Some(mtp);
+        assert_eq!(
+            cfg.expected_weight_bytes(),
+            (15_262_613_504 - 656 * 1024 * 1024) + 375_226_368
+        );
+        cfg.embed_io = Some("gpu".to_string());
+        assert_eq!(cfg.expected_weight_bytes(), 15_262_613_504 + 375_226_368);
+
+        assert_eq!(cfg.parallel_slots(), 1);
+        cfg.extra_args = vec!["--parallel".to_string(), "2".to_string()];
+        assert_eq!(cfg.parallel_slots(), 2);
+        cfg.extra_args = vec!["--parallel=3".to_string()];
+        assert_eq!(cfg.parallel_slots(), 3);
+        cfg.extra_args = vec!["--parallel".to_string(), "0".to_string()];
+        assert_eq!(cfg.parallel_slots(), 1);
     }
 }

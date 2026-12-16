@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -149,29 +149,43 @@ pub fn estimate_required_mib(cfg: &EngineLaunchConfig, override_mib: u64) -> u64
         return override_mib;
     }
     let pool_mib = cfg.pool_mib.unwrap_or(ENGINE_DEFAULT_POOL_MIB) as u64;
-    let mut mib = cfg.expected_weight_bytes() / (1024 * 1024);
+    let mut weights_mib = cfg.expected_weight_bytes() / (1024 * 1024);
     if std::fs::metadata(&cfg.model_path).is_err() {
-        mib = mib.saturating_add(pool_mib.saturating_sub(1536));
+        let fallback = if pool_mib > 0 {
+            13_900u64.min(pool_mib)
+        } else {
+            13_900
+        };
+        weights_mib = weights_mib.saturating_add(fallback);
     }
     if let Some(mtp) = &cfg.mtp_path
         && std::fs::metadata(mtp).is_err()
     {
-        mib = mib.saturating_add(360);
+        weights_mib = weights_mib.saturating_add(360);
     }
-    let kv_scale = if cfg.kv_format.as_deref() == Some("fp16") {
-        2.0
-    } else {
-        1.0
+    let slots = cfg.parallel_slots().max(1) as u64;
+    let base_overhead_mib =
+        420 + if cfg.mtp_path.is_some() { 30 } else { 0 } + slots.saturating_sub(1) * 130;
+    let kv_mib_per_1k = match cfg.kv_format.as_deref() {
+        Some("fp16") => 28,
+        Some("k8v4") => 11,
+        Some("q4_0") => 8,
+        _ => 14,
     };
-    let max_ctx = cfg.max_ctx.unwrap_or(ENGINE_DEFAULT_MAX_CTX);
-    let ctx_scale = ((max_ctx as f64) / 32768.0).max(1.0);
-    let overhead_mib = (2700.0 + 600.0 * kv_scale * ctx_scale) as u64;
+    let max_ctx = cfg.max_ctx.unwrap_or(ENGINE_DEFAULT_MAX_CTX) as u64;
+    let kv_mib = max_ctx
+        .saturating_mul(slots)
+        .div_ceil(1024)
+        .saturating_mul(kv_mib_per_1k);
     let cap = if pool_mib > 0 {
-        pool_mib.saturating_add(512)
+        pool_mib.saturating_add(256)
     } else {
         u64::MAX
     };
-    mib.saturating_add(overhead_mib).clamp(256, cap)
+    weights_mib
+        .saturating_add(base_overhead_mib)
+        .saturating_add(kv_mib)
+        .clamp(256, cap)
 }
 
 pub type EngineFactory = Arc<
@@ -241,6 +255,8 @@ pub struct EngineManager {
     meminfo_reader: MeminfoReader,
     pub ram_headroom_mib: u64,
     pub required_ram_mib: u64,
+    required_ram_override_mib: u64,
+    observed_required_mib: AtomicU64,
     pub lease_grace_s: f64,
     pub idle_timeout_s: f64,
     default_lease_ttl_s: f64,
@@ -270,7 +286,8 @@ impl EngineManager {
             .meminfo_reader
             .unwrap_or_else(|| Arc::new(|| read_proc_meminfo(Path::new("/proc/meminfo"))));
 
-        let required_ram_mib = estimate_required_mib(&launch_cfg, opts.required_ram_mib);
+        let required_ram_override_mib = opts.required_ram_mib;
+        let required_ram_mib = estimate_required_mib(&launch_cfg, required_ram_override_mib);
         let model_fingerprint = launch_cfg.fingerprint();
         let default_max_ctx = launch_cfg.max_ctx.unwrap_or(ENGINE_DEFAULT_MAX_CTX);
         let static_info = EngineInfo {
@@ -304,6 +321,8 @@ impl EngineManager {
             meminfo_reader,
             ram_headroom_mib: opts.ram_headroom_mib,
             required_ram_mib,
+            required_ram_override_mib,
+            observed_required_mib: AtomicU64::new(0),
             lease_grace_s: opts.lease_grace_s.max(0.0),
             idle_timeout_s: opts.idle_timeout_s.max(0.0),
             default_lease_ttl_s: opts.default_lease_ttl_s.max(5.0),
@@ -419,7 +438,12 @@ impl EngineManager {
             .or_else(|| mi.get("MemFree"))
             .unwrap_or(&0);
         let swap_free = *mi.get("SwapFree").unwrap_or(&0);
-        let req = self.required_ram_mib;
+        let observed = self.observed_required_mib.load(Ordering::Relaxed);
+        let req = if observed > 0 {
+            observed
+        } else {
+            self.required_ram_mib
+        };
         let headroom = self.ram_headroom_mib;
         let threshold = req.saturating_add(headroom);
         let (ok, shortfall) = if total == 0 && avail == 0 {
@@ -687,6 +711,19 @@ impl EngineManager {
 
         let dt = t0.elapsed().as_secs_f64();
         let eng_info = eng.info();
+        if self.required_ram_override_mib == 0
+            && let Ok(ms) = eng.mem_stats()
+            && let Some(used_mib) = ms.get("used_mib").and_then(|s| s.parse::<u64>().ok())
+            && used_mib >= 2048
+        {
+            let calibrated = used_mib.saturating_add(190);
+            self.observed_required_mib
+                .store(calibrated, Ordering::Relaxed);
+            info!(
+                "Calibrated required_ram_mib={} MiB from MEM_STATS (used_mib={} + 190 MiB OS/KFD)",
+                calibrated, used_mib
+            );
+        }
         let now_mono = Instant::now();
         let now_wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -928,5 +965,236 @@ impl EngineClient for EngineManager {
 
     fn close(&self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    const COMPACT_V3_BYTES: u64 = 15_262_613_504;
+    const MTP_BYTES: u64 = 375_226_368;
+
+    fn make_sparse(path: &Path, len: u64) {
+        let f = File::create(path).unwrap();
+        f.set_len(len).unwrap();
+    }
+
+    struct StubMemEngine {
+        stats: Result<HashMap<String, String>, EngineError>,
+    }
+
+    impl EngineClient for StubMemEngine {
+        fn info(&self) -> EngineInfo {
+            EngineInfo::default()
+        }
+        fn model_fingerprint(&self) -> &str {
+            "stubfp"
+        }
+        fn prefill(
+            &self,
+            _: usize,
+            _: &[u32],
+            _: &[String],
+            _: Option<&mut dyn FnMut(PrefillProgress)>,
+            _: Option<&Arc<AtomicBool>>,
+        ) -> Result<PrefillResult, EngineError> {
+            Err(EngineError::generic("unused"))
+        }
+        fn decode(
+            &self,
+            _: usize,
+            _: usize,
+            _: &DecodeOptions,
+            _: Option<&mut dyn FnMut(u32)>,
+            _: Option<&Arc<AtomicBool>>,
+        ) -> Result<DecodeResult, EngineError> {
+            Err(EngineError::generic("unused"))
+        }
+        fn slot_reset(&self, _: usize) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn gdn_save(&self, _: usize, _: &Path) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn gdn_load(&self, _: usize, _: &Path) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn kv_save(&self, _: usize, _: &Path, _: usize) -> Result<usize, EngineError> {
+            Ok(0)
+        }
+        fn kv_load(&self, _: usize, _: &Path, _: isize) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
+            self.stats.clone()
+        }
+        fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
+            Ok(HashMap::new())
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn estimate_required_mib_matches_measured_modes_and_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let model = tmp.path().join("Compact-v3.strata");
+        let mtp = tmp.path().join("MTP.strata");
+        make_sparse(&model, COMPACT_V3_BYTES);
+        make_sparse(&mtp, MTP_BYTES);
+
+        // plain 1x8K int8
+        let mut cfg = EngineLaunchConfig::new("qwen4-engine", &model);
+        cfg.max_ctx = Some(8192);
+        assert_eq!(estimate_required_mib(&cfg, 0), 14_431);
+
+        // parallel=2 2x8K int8 (both split and `=` extra_args forms)
+        cfg.extra_args = vec!["--parallel".to_string(), "2".to_string()];
+        assert_eq!(estimate_required_mib(&cfg, 0), 14_673);
+        cfg.extra_args = vec!["--parallel=2".to_string()];
+        assert_eq!(estimate_required_mib(&cfg, 0), 14_673);
+        cfg.extra_args.clear();
+
+        // mtp 1x8K int8
+        cfg.mtp_path = Some(mtp.clone());
+        assert_eq!(estimate_required_mib(&cfg, 0), 14_819);
+
+        // mtp 1x32K int8 (engine default) -> 15,155 MiB model + 1,536 headroom = 16,691 MiB (16.30 GiB)
+        cfg.max_ctx = None;
+        cfg.kv_format = None;
+        let default_req = estimate_required_mib(&cfg, 0);
+        assert_eq!(default_req, 15_155);
+        assert_eq!(default_req + EngineManagerOptions::default().ram_headroom_mib, 16_691);
+
+        // KV formats at 32K + MTP
+        cfg.kv_format = Some("fp16".to_string());
+        assert_eq!(estimate_required_mib(&cfg, 0), 15_603);
+        cfg.kv_format = Some("k8v4".to_string());
+        assert_eq!(estimate_required_mib(&cfg, 0), 15_059);
+        cfg.kv_format = Some("q4_0".to_string());
+        assert_eq!(estimate_required_mib(&cfg, 0), 14_963);
+
+        // Explicit override short-circuits estimation
+        assert_eq!(estimate_required_mib(&cfg, 12_345), 12_345);
+
+        // Missing files fallback & pool cap behavior
+        let mut missing = EngineLaunchConfig::new("qwen4-engine", PathBuf::from("/no/such/m.strata"));
+        missing.mtp_path = Some(PathBuf::from("/no/such/mtp.strata"));
+        assert_eq!(estimate_required_mib(&missing, 0), 15_158);
+        missing.pool_mib = Some(10_000);
+        assert_eq!(estimate_required_mib(&missing, 0), 10_256);
+        missing.pool_mib = Some(0);
+        assert_eq!(estimate_required_mib(&missing, 0), 15_158);
+    }
+
+    #[test]
+    fn observed_required_mib_calibrates_from_mem_stats_and_respects_guards() {
+        let tmp = TempDir::new().unwrap();
+        let model = tmp.path().join("Compact-v3.strata");
+        let mtp = tmp.path().join("MTP.strata");
+        make_sparse(&model, COMPACT_V3_BYTES);
+        make_sparse(&mtp, MTP_BYTES);
+
+        let mut cfg = EngineLaunchConfig::new("qwen4-engine", &model);
+        cfg.mtp_path = Some(mtp);
+
+        // 1. Calibrates from MEM_STATS used_mib >= 2048 and persists across unload/reload
+        let avail = Arc::new(Mutex::new(20_000u64));
+        let avail_r = Arc::clone(&avail);
+        let mgr = EngineManager::new(
+            cfg.clone(),
+            EngineManagerOptions {
+                ram_headroom_mib: 1536,
+                required_ram_mib: 0,
+                engine_factory: Some(Arc::new(|_, _| {
+                    Ok(Arc::new(StubMemEngine {
+                        stats: Ok(HashMap::from([("used_mib".to_string(), "14932".to_string())])),
+                    }) as Arc<dyn EngineClient>)
+                })),
+                meminfo_reader: Some(Arc::new(move || {
+                    HashMap::from([
+                        ("MemTotal".to_string(), 27_698),
+                        ("MemAvailable".to_string(), *avail_r.lock().unwrap()),
+                    ])
+                })),
+                ..EngineManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(mgr.check_memory().required_mib, 15_155);
+        mgr.ensure_loaded(false, "initial").unwrap();
+        let after = mgr.check_memory();
+        assert_eq!(after.required_mib, 15_122);
+        assert_eq!(after.threshold_mib, 16_658);
+
+        assert!(mgr.unload("test", true, true));
+        assert_eq!(mgr.check_memory().required_mib, 15_122);
+
+        *avail.lock().unwrap() = 16_650;
+        match mgr.ensure_loaded(false, "reload_tight") {
+            Err(ManagerError::InsufficientMemory(mc)) => {
+                assert_eq!(mc.required_mib, 15_122);
+                assert_eq!(mc.shortfall_mib, 8);
+            }
+            other => panic!("expected InsufficientMemory, got {other:?}"),
+        }
+        *avail.lock().unwrap() = 16_660;
+        mgr.ensure_loaded(false, "reload_ok").unwrap();
+        mgr.shutdown();
+
+        // 2. Tiny mock used_mib (< 2048) and mem_stats errors do not overwrite estimate
+        for stats in [
+            Ok(HashMap::from([("used_mib".to_string(), "1000".to_string())])),
+            Err(EngineError::generic("unsupported")),
+        ] {
+            let mgr = EngineManager::new(
+                cfg.clone(),
+                EngineManagerOptions {
+                    required_ram_mib: 0,
+                    engine_factory: Some(Arc::new(move |_, _| {
+                        Ok(Arc::new(StubMemEngine { stats: stats.clone() }) as Arc<dyn EngineClient>)
+                    })),
+                    meminfo_reader: Some(Arc::new(|| {
+                        HashMap::from([
+                            ("MemTotal".to_string(), 27_698),
+                            ("MemAvailable".to_string(), 20_000),
+                        ])
+                    })),
+                    ..EngineManagerOptions::default()
+                },
+            )
+            .unwrap();
+            mgr.ensure_loaded(false, "test").unwrap();
+            assert_eq!(mgr.check_memory().required_mib, 15_155);
+            mgr.shutdown();
+        }
+
+        // 3. Explicit required_ram_mib override disables MEM_STATS calibration
+        let mgr = EngineManager::new(
+            cfg,
+            EngineManagerOptions {
+                required_ram_mib: 16_000,
+                engine_factory: Some(Arc::new(|_, _| {
+                    Ok(Arc::new(StubMemEngine {
+                        stats: Ok(HashMap::from([("used_mib".to_string(), "14932".to_string())])),
+                    }) as Arc<dyn EngineClient>)
+                })),
+                meminfo_reader: Some(Arc::new(|| {
+                    HashMap::from([
+                        ("MemTotal".to_string(), 27_698),
+                        ("MemAvailable".to_string(), 20_000),
+                    ])
+                })),
+                ..EngineManagerOptions::default()
+            },
+        )
+        .unwrap();
+        mgr.ensure_loaded(false, "override").unwrap();
+        assert_eq!(mgr.check_memory().required_mib, 16_000);
+        mgr.shutdown();
     }
 }
