@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn large_text_streaming_handles_offset_limit_and_oversized_single_line() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::util::TestTempDir::new().unwrap();
         let multi = dir.path().join("multi.txt");
         std::fs::write(&multi, "l1\nl2\nl3\nl4\nl5\n").unwrap();
         let sz = std::fs::metadata(&multi).unwrap().len();

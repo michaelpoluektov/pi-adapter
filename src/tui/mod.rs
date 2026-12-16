@@ -2402,7 +2402,7 @@ mod tests {
 
     #[test]
     fn slash_resume_lists_and_switches_sessions_synchronously() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = crate::util::TestTempDir::new().unwrap();
         let sessions_dir = tmp.path().join("sessions");
         let cwd = tmp.path().join("repo");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -2566,7 +2566,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_read_only_batch_preserves_exact_call_id_order() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = crate::util::TestTempDir::new().unwrap();
         std::fs::write(tmp.path().join("a.txt"), "ALPHA_CONTENT\n").unwrap();
         std::fs::write(tmp.path().join("b.txt"), "BETA_CONTENT\n").unwrap();
 

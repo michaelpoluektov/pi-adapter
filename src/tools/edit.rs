@@ -516,7 +516,7 @@ pub fn execute(raw_args: &Value, cwd: &Path) -> ToolExecResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use crate::util::TestTempDir as TempDir;
 
     #[test]
     fn edit_multi_block_and_legacy_and_errors() {

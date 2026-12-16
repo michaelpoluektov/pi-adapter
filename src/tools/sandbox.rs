@@ -959,7 +959,7 @@ pub async fn probe_bash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use crate::util::TestTempDir as TempDir;
 
     fn dummy_obs(
         writes: Vec<FsChange>,

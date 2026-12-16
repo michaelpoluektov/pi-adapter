@@ -297,7 +297,7 @@ pub fn format_relative_age(unix_secs: u64, now_secs: u64) -> String {
 mod tests {
     use super::*;
     use crate::tui::session::NoticeLevel;
-    use tempfile::TempDir;
+    use crate::util::TestTempDir as TempDir;
 
     fn make_session(id: &str, cwd: &Path, updated_at: u64, first_msg: &str) -> SavedSession {
         let entries = vec![

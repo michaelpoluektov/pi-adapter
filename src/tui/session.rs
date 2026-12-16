@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(clamp_thinking_level("max"), "xhigh");
         assert_eq!(clamp_thinking_level("high"), "high");
 
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = crate::util::TestTempDir::new().unwrap();
         let mut s = SessionState::new(
             "qwen4-test".into(),
             32768,

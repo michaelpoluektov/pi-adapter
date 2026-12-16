@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
 use log::{Level, LevelFilter, Metadata, Record, info};
 use tokio::net::TcpListener;
 

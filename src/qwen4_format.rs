@@ -1465,7 +1465,7 @@ mod tests {
         );
 
         // 6. Deterministic in-memory HF BPE tokenizer fixture check
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::util::TestTempDir::new().unwrap();
         let hf_path = crate::tokenizer::tests::write_hf_fixture(dir.path());
         let hf_tok = Qwen4Tokenizer::from_file(&hf_path).expect("load HF fixture");
         let mut huge_code = String::new();

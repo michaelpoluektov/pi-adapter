@@ -1026,7 +1026,7 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::path::PathBuf;
-    use tempfile::TempDir;
+    use crate::util::TestTempDir as TempDir;
 
     const COMPACT_V3_BYTES: u64 = 15_262_613_504;
     const MTP_BYTES: u64 = 375_226_368;

@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn expected_weight_bytes_uses_656mib_embed_and_parses_parallel_slots() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = crate::util::TestTempDir::new().unwrap();
         let model = tmp.path().join("Compact-v3.strata");
         let mtp = tmp.path().join("MTP.strata");
         std::fs::File::create(&model)
@@ -1163,7 +1163,7 @@ mod tests {
     fn subprocess_survives_spawning_thread_exit_and_reports_is_alive() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = crate::util::TestTempDir::new().unwrap();
         let script_path = tmp.path().join("fake-engine.sh");
         let script = r#"#!/bin/sh
 echo "READY 4096 stop"
