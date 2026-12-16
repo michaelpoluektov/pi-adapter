@@ -161,7 +161,7 @@ impl EngineClient for FakeEngine {
         max_new: usize,
         opts: &DecodeOptions,
         mut on_token: Option<&mut dyn FnMut(u32)>,
-        _abort: Option<&Arc<AtomicBool>>,
+        abort: Option<&Arc<AtomicBool>>,
     ) -> Result<DecodeResult, EngineError> {
         let mut st = self.state.lock().unwrap();
         st.decode_opts.push(opts.clone());
@@ -172,16 +172,24 @@ impl EngineClient for FakeEngine {
             v.push(self.tok.id_im_end());
             v
         });
-        let emitted: Vec<u32> = script.into_iter().take(max_new).collect();
-        st.ops.push(FakeOp::Decode(emitted.len()));
-        for &tid in &emitted {
+        let mut cancelled = false;
+        let mut emitted = Vec::new();
+        for tid in script.into_iter().take(max_new) {
+            if abort.is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed)) {
+                cancelled = true;
+                break;
+            }
             st.tokens.push(tid);
+            emitted.push(tid);
             if let Some(cb) = on_token.as_deref_mut() {
                 cb(tid);
             }
         }
+        st.ops.push(FakeOp::Decode(emitted.len()));
         st.pos = st.tokens.len();
-        let reason = if emitted.last().copied() == Some(self.tok.id_im_end()) {
+        let reason = if cancelled {
+            "cancel"
+        } else if emitted.last().copied() == Some(self.tok.id_im_end()) {
             "stop"
         } else {
             "length"
@@ -477,7 +485,8 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
     let r2_id = r2["id"].as_str().unwrap().to_string();
     assert!(r2["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
     assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
-    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(&r2_id))));
+    // Lazy checkpointing: while r2 stays hot in RAM (< checkpoint_interval), zero SSD writes occur.
+    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(&r2_id))));
 
     let prefill_n = eng
         .ops()
@@ -497,7 +506,8 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
     assert!(full_decoded.contains("EXIT_CODE=1"));
     assert!(full_decoded.contains("tool output capped at 320 tokens"));
 
-    // Turn 3 (unrelated session resets slot 0, then cold-resume r2 from disk)
+    // Turn 3 (unrelated session switches slot 0 -> flushes hot r2 to disk, then cold-resume r2)
+    eng.clear_ops();
     let (st, _) = http
         .post_json(
             "/v1/responses",
@@ -505,6 +515,7 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
         )
         .await;
     assert_eq!(st, 200);
+    assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(&r2_id))));
 
     eng.clear_ops();
     let (st, r3) = http
@@ -562,6 +573,8 @@ fn uncheckpointed_rewind_and_disk_quota() {
             response_json: &json!({"id": "resp_1"}),
         })
         .unwrap();
+    // Explicitly flush resp_1 to create a disk checkpoint boundary before uncheckpointed resp_2.
+    store.flush_hot_slot().unwrap();
 
     store.prepare_for_request(Some("resp_1")).unwrap();
     eng.prefill(0, &[40, 50], &[], None, None).unwrap();
@@ -629,6 +642,7 @@ fn uncheckpointed_rewind_and_disk_quota() {
             response_json: &json!({"id": "resp_b3"}),
         })
         .unwrap();
+    store.flush_hot_slot().unwrap();
 
     assert!(
         store.disk_usage_bytes() <= 6_000,
@@ -919,7 +933,7 @@ done
 }
 
 #[tokio::test]
-async fn all_seven_tools_work_per_pi_spec() {
+async fn all_four_core_tools_work_and_removed_tools_rejected() {
     let dir = TempDir::new().unwrap();
     let env = SessionToolEnv {
         session_id: "sess-1".into(),
@@ -965,25 +979,11 @@ async fn all_seven_tools_work_per_pi_spec() {
     assert!(!e.is_error);
     assert_eq!(e.as_text(), "Successfully replaced 1 block(s) in sub/hello.txt.");
 
-    let g = execute_tool(
-        "grep",
-        &json!({ "pattern": "needle", "context": 1 }),
-        dir.path(),
-        &env,
-        None,
-    )
-    .await;
-    assert!(!g.is_error);
-    assert!(g.as_text().contains("sub/hello.txt:3: needle here"));
-    assert!(g.as_text().contains("sub/hello.txt-2- LINE_TWO"));
-
-    let f = execute_tool("find", &json!({ "pattern": "*.txt" }), dir.path(), &env, None).await;
-    assert!(!f.is_error);
-    assert_eq!(f.as_text(), "sub/hello.txt");
-
-    let l = execute_tool("ls", &json!({}), dir.path(), &env, None).await;
-    assert!(!l.is_error);
-    assert_eq!(l.as_text(), "sub/");
+    for removed in ["grep", "find", "ls"] {
+        let res = execute_tool(removed, &json!({}), dir.path(), &env, None).await;
+        assert!(res.is_error, "{removed} should be rejected");
+        assert!(res.as_text().contains("not found"), "{removed}: {}", res.as_text());
+    }
 
     let b = execute_tool(
         "bash",
@@ -1061,6 +1061,18 @@ async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
         .expect("headless run succeeds");
 
     assert!(!Path::new("/tmp/should_not_exist_chardx_test").exists());
+    // Ephemeral -p run deletes its server-side conversation responses (while reusable prefix cache stays).
+    assert!(store.hot_response_id().is_none());
+    let leftover_branch_files: Vec<String> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("branch_") || n.starts_with("resp_"))
+        .collect();
+    assert!(
+        leftover_branch_files.is_empty(),
+        "ephemeral -p left branch/response files behind: {leftover_branch_files:?}"
+    );
 
     srv.abort();
     store.close();
@@ -1271,7 +1283,7 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
             response_id: Some("resp_1".into()),
             reasoning: "planning".into(),
             text: "Checking files.".into(),
-            tool_calls: ["read", "edit", "write", "bash", "grep", "find", "ls"]
+            tool_calls: ["read", "edit", "write", "bash"]
                 .iter()
                 .enumerate()
                 .map(|(i, name)| ClientToolCall {
@@ -1335,9 +1347,6 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
         "~ edit",
         "+ write",
         "$ bash",
-        "/ grep",
-        "? find",
-        "≡ ls",
         "$ running bash",
         "Keybindings:",
         "Shift+Enter / Alt+Enter",
@@ -2551,4 +2560,41 @@ async fn phase_dependent_sampling_defaults_overrides_and_think_detection() {
     assert_eq!(missing_toks.post_temp, None);
     assert_eq!(missing_toks.think_start_id, None);
     assert!(!missing_toks.in_think);
+}
+
+#[test]
+fn cancelled_turn_is_not_committed_and_writes_no_gdn() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let mut script = tok.encode_data("partial thought");
+    script.push(tok.id_think_end());
+    script.extend(tok.encode_data("partial reply"));
+    script.push(tok.id_im_end());
+
+    let eng = FakeEngine::new(tok.clone(), vec![script]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(eng.clone(), None, tok, store.clone(), HarnessConfig::default());
+
+    let abort = Arc::new(AtomicBool::new(false));
+    let abort_cb = Arc::clone(&abort);
+    let mut on_sse = move |ev: &str, _data: Value| {
+        if ev == "response.reasoning_summary_text.delta" {
+            // Cancel mid-decode after first streamed reasoning token.
+            abort_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let res = svc
+        .create_response(
+            &json!({"model": "qwen4-test", "input": "hello", "store": true}),
+            Some(&mut on_sse),
+            Some(&abort),
+        )
+        .unwrap();
+    let rid = res["id"].as_str().unwrap();
+    assert_eq!(res["status"], "incomplete");
+    assert_eq!(res["incomplete_details"]["reason"], "cancelled");
+    assert!(!store.is_resumable(rid));
+    assert!(store.hot_response_id().is_none());
+    assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(rid))));
+    store.close();
 }

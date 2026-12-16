@@ -336,11 +336,14 @@ impl EngineManager {
             .name("chardx-engine-watchdog".to_string())
             .spawn(move || {
                 loop {
-                    let guard = stop_ref.stopped.lock().unwrap();
+                    let guard = stop_ref.stopped.lock().unwrap_or_else(|e| e.into_inner());
                     if *guard {
                         break;
                     }
-                    let (guard, _) = stop_ref.cv.wait_timeout(guard, watchdog_interval).unwrap();
+                    let (guard, _) = stop_ref
+                        .cv
+                        .wait_timeout(guard, watchdog_interval)
+                        .unwrap_or_else(|e| e.into_inner());
                     if *guard {
                         break;
                     }
@@ -353,7 +356,7 @@ impl EngineManager {
                 }
             })
             .ok();
-        *mgr.watchdog_handle.lock().unwrap() = handle;
+        *mgr.watchdog_handle.lock().unwrap_or_else(|e| e.into_inner()) = handle;
 
         if opts.eager_load {
             mgr.ensure_loaded(false, "startup")?;
@@ -468,7 +471,7 @@ impl EngineManager {
             last_reason,
             grace_remaining,
         ) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_expired_leases_locked(&mut st, now);
             let loaded = st.engine.is_some();
             let loading = st.loading;
@@ -531,7 +534,7 @@ impl EngineManager {
 
         // Fast path: engine already loaded, or heartbeat-only renewal (`load == false`).
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_expired_leases_locked(&mut st, now);
             if st.engine.is_some() {
                 st.leases
@@ -547,10 +550,10 @@ impl EngineManager {
         }
 
         // Slow path: need to load engine under exec_lock.
-        let _exec = self.exec_lock.lock().unwrap();
+        let _exec = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_loaded_exec_locked(force, &format!("lease:{cid}"))?;
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let t_done = Instant::now();
             st.leases
                 .insert(cid.to_string(), t_done + Duration::from_secs_f64(ttl));
@@ -564,7 +567,7 @@ impl EngineManager {
         let cid = client_id.trim();
         let now = Instant::now();
         let should_immediate_unload = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_expired_leases_locked(&mut st, now);
             if st.leases.remove(cid).is_some() {
                 info!(
@@ -589,20 +592,20 @@ impl EngineManager {
 
     pub fn ensure_loaded(&self, force: bool, reason: &str) -> Result<(), ManagerError> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.engine.is_some() {
                 st.last_activity = Instant::now();
                 return Ok(());
             }
         }
-        let _exec = self.exec_lock.lock().unwrap();
+        let _exec = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_loaded_exec_locked(force, reason)
     }
 
     /// Caller MUST already hold `self.exec_lock`.
     pub fn ensure_loaded_exec_locked(&self, force: bool, reason: &str) -> Result<(), ManagerError> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.engine.is_some() {
                 st.last_activity = Instant::now();
                 return Ok(());
@@ -623,7 +626,7 @@ impl EngineManager {
         let t0 = Instant::now();
         let expected_bytes = self.cfg.expected_weight_bytes();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.loading = true;
             st.load_started = Some(t0);
         }
@@ -666,7 +669,7 @@ impl EngineManager {
             Err(err) => {
                 let elapsed = t0.elapsed().as_secs_f64();
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.loading = false;
                     st.load_started = None;
                 }
@@ -691,7 +694,7 @@ impl EngineManager {
             .unwrap_or(0.0);
 
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.engine = Some(eng);
             st.loading = false;
             st.load_started = None;
@@ -732,7 +735,7 @@ impl EngineManager {
 
     pub fn mark_activity_done(&self) {
         let now = Instant::now();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.last_activity = now;
         Self::prune_expired_leases_locked(&mut st, now);
         if st.leases.is_empty() && st.engine.is_some() {
@@ -742,7 +745,7 @@ impl EngineManager {
 
     pub fn unload(&self, reason: &str, clear_leases: bool, blocking: bool) -> bool {
         let _exec = if blocking {
-            self.exec_lock.lock().unwrap()
+            self.exec_lock.lock().unwrap_or_else(|e| e.into_inner())
         } else {
             match self.exec_lock.try_lock() {
                 Ok(g) => g,
@@ -751,7 +754,7 @@ impl EngineManager {
         };
 
         let (eng, hooks) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(eng) = st.engine.clone() else {
                 if clear_leases {
                     st.leases.clear();
@@ -774,7 +777,7 @@ impl EngineManager {
         eng.close();
 
         let unload_count = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.engine = None;
             st.loaded_at = None;
             st.last_zero_leases = None;
@@ -802,7 +805,7 @@ impl EngineManager {
     fn watchdog_tick(&self) {
         let now = Instant::now();
         let decision = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_expired_leases_locked(&mut st, now);
             if st.engine.is_none() {
                 None
@@ -829,7 +832,7 @@ impl EngineManager {
     }
 
     fn require_live_engine(&self) -> Result<Arc<dyn EngineClient>, EngineError> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.engine
             .clone()
             .ok_or_else(|| EngineError::new("Engine is not loaded", "engine_unloaded"))
@@ -840,11 +843,11 @@ impl EngineManager {
             return;
         }
         {
-            let mut stopped = self.watchdog_stop.stopped.lock().unwrap();
+            let mut stopped = self.watchdog_stop.stopped.lock().unwrap_or_else(|e| e.into_inner());
             *stopped = true;
             self.watchdog_stop.cv.notify_all();
         }
-        if let Some(h) = self.watchdog_handle.lock().unwrap().take() {
+        if let Some(h) = self.watchdog_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
         self.unload("shutdown", true, true);
@@ -853,7 +856,7 @@ impl EngineManager {
 
 impl EngineClient for EngineManager {
     fn info(&self) -> EngineInfo {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(eng) = &st.engine {
             eng.info()
         } else {
@@ -910,14 +913,14 @@ impl EngineClient for EngineManager {
     }
 
     fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
-        match self.state.lock().unwrap().engine.clone() {
+        match self.state.lock().unwrap_or_else(|e| e.into_inner()).engine.clone() {
             Some(e) => e.mem_stats(),
             None => Ok(HashMap::new()),
         }
     }
 
     fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
-        match self.state.lock().unwrap().engine.clone() {
+        match self.state.lock().unwrap_or_else(|e| e.into_inner()).engine.clone() {
             Some(e) => e.vision_status(),
             None => Ok(HashMap::new()),
         }

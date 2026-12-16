@@ -369,11 +369,12 @@ impl ResponsesService {
         })
     }
 
+    pub fn is_response_resumable(&self, response_id: &str) -> bool {
+        self.store.is_resumable(response_id)
+    }
+
     pub fn get_response_object(&self, response_id: &str) -> Option<Value> {
-        if !self.store.is_resumable(response_id) {
-            return None;
-        }
-        let node = self.store.get_response(response_id).ok()??;
+        let node = self.store.get_resumable_response(response_id).ok()??;
         if let Some(js) = node.response_json {
             return Some(js);
         }
@@ -472,7 +473,7 @@ impl ResponsesService {
 
         let prefix_hash = hash_prefix_tokens(&prefix_tokens);
 
-        let _exec_guard = self.exec_lock.lock().unwrap();
+        let _exec_guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mgr) = &self.manager
             && !mgr.is_loaded()
         {
@@ -614,7 +615,7 @@ impl ResponsesService {
         let resp_id = new_id("resp");
         let created_at = now_unix_secs();
 
-        let _exec_guard = self.exec_lock.lock().unwrap();
+        let _exec_guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mgr) = &self.manager {
             mgr.ensure_loaded_exec_locked(false, "request")
                 .map_err(ApiError::from)?;
@@ -1092,7 +1093,11 @@ impl ResponsesService {
             }
         };
 
-        let tail_evs = parser.finish();
+        let tail_evs = if dec.finish_reason == "stop" {
+            parser.finish()
+        } else {
+            parser.finish_incomplete()
+        };
         state.handle_events(tail_evs, &mut emitter);
         state.close_reasoning(&mut emitter);
         state.close_message(&mut emitter);
@@ -1151,7 +1156,9 @@ impl ResponsesService {
         }
 
         // 5. Commit DAG node & apply checkpoint policy
-        if store_flag && dec.finish_reason != "oom" && dec.finish_reason != "nonfinite" {
+        // Never commit cancelled/oom/nonfinite responses (avoids flushing aborted GDN/KV to SSD
+        // and polluting hot slot 0 with uncommitted tokens).
+        if store_flag && !matches!(dec.finish_reason.as_str(), "oom" | "nonfinite" | "cancel") {
             let mut turn_delta_tokens =
                 Vec::with_capacity(prompt_tokens_for_commit.len() + dec.tokens.len());
             turn_delta_tokens.extend_from_slice(&prompt_tokens_for_commit);
@@ -1170,7 +1177,7 @@ impl ResponsesService {
             if let Err(e) = commit_res {
                 log::error!("StateStore commit_response failed: {e}");
             }
-        } else if dec.finish_reason == "oom" || dec.finish_reason == "nonfinite" {
+        } else {
             self.store.invalidate_hot_slot();
         }
 

@@ -124,7 +124,7 @@ pub struct ChatArgs {
     #[arg(long, default_value = "medium")]
     pub thinking: String,
 
-    /// Comma-separated active built-in tools (default: read,bash,edit,write; also grep,find,ls)
+    /// Comma-separated active built-in tools (default: read,bash,edit,write)
     #[arg(long, default_value = "read,bash,edit,write")]
     pub tools: String,
 

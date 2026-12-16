@@ -64,9 +64,6 @@ pub fn tool_snippet(name: &str) -> Option<&'static str> {
             "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
         ),
         "write" => Some("Create or overwrite files"),
-        "grep" => Some("Search file contents for patterns (respects .gitignore)"),
-        "find" => Some("Find files by glob pattern (respects .gitignore)"),
-        "ls" => Some("List directory contents"),
         _ => None,
     }
 }
@@ -322,7 +319,7 @@ pub fn build_system_prompt(opts: &SystemPromptOptions) -> String {
             }
         };
 
-        if has_tool("bash") && !has_tool("grep") && !has_tool("find") && !has_tool("ls") {
+        if has_tool("bash") {
             push_rule("Use bash for file operations like ls, rg, find");
         }
         for name in &opts.selected_tools {
@@ -433,7 +430,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_prompt_matches_pi_spec_with_and_without_grep() {
+    fn system_prompt_matches_pi_spec_for_core_tools() {
         let mut opts = SystemPromptOptions {
             cwd: PathBuf::from("/workspace"),
             selected_tools: vec!["read".into(), "bash".into(), "edit".into(), "write".into()],
@@ -457,10 +454,10 @@ mod tests {
         ));
         assert!(prompt.ends_with("<cwd>\n/workspace\n</cwd>"));
 
-        opts.selected_tools.push("grep".into());
+        opts.selected_tools = vec!["read".into()];
         opts.context_files = Some(vec![]);
-        let with_grep = build_system_prompt(&opts);
-        assert!(!with_grep.contains("Use bash for file operations"));
-        assert!(with_grep.contains("- grep: Search file contents for patterns (respects .gitignore)"));
+        let read_only = build_system_prompt(&opts);
+        assert!(!read_only.contains("Use bash for file operations"));
+        assert!(read_only.contains("- read: Read file contents"));
     }
 }

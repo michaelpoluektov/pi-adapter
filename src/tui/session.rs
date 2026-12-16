@@ -39,6 +39,7 @@ pub enum SessionEntry {
         call_id: String,
         tool_name: String,
         output_value: Value,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         display_text: String,
         is_error: bool,
     },
@@ -66,6 +67,52 @@ impl SessionEntry {
             is_error: true,
         }
     }
+}
+
+/// Restore `display_text` on deserialized `ToolResult` entries where it was deduplicated on disk.
+pub fn hydrate_session_entries(entries: &mut [SessionEntry]) {
+    for entry in entries {
+        if let SessionEntry::ToolResult {
+            output_value,
+            display_text,
+            ..
+        } = entry
+            && display_text.is_empty()
+        {
+            *display_text = match output_value {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                other => other.to_string(),
+            };
+        }
+    }
+}
+
+/// Deduplicate `display_text` when it matches `output_value` so text tool results are stored once.
+fn compact_entries_for_disk(entries: &[SessionEntry]) -> Vec<SessionEntry> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            SessionEntry::ToolResult {
+                call_id,
+                tool_name,
+                output_value,
+                display_text,
+                is_error,
+            } if output_value.as_str() == Some(display_text.as_str()) => SessionEntry::ToolResult {
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                output_value: output_value.clone(),
+                display_text: String::new(),
+                is_error: *is_error,
+            },
+            other => other.clone(),
+        })
+        .collect()
 }
 
 pub struct SessionState {
@@ -108,13 +155,14 @@ impl SessionState {
     }
 
     pub fn from_saved(
-        saved: SavedSession,
+        mut saved: SavedSession,
         fallback_model_id: &str,
         context_window: usize,
         max_tokens: usize,
         system_prompt: String,
         tools: Vec<Value>,
     ) -> Self {
+        hydrate_session_entries(&mut saved.entries);
         let model_id = if saved.model_id.trim().is_empty() {
             fallback_model_id.to_string()
         } else {
@@ -152,7 +200,7 @@ impl SessionState {
             updated_at: now,
             title: session_title(&self.entries),
             latest_response_id: self.latest_response_id().map(str::to_string),
-            entries: self.entries.clone(),
+            entries: compact_entries_for_disk(&self.entries),
         }
     }
 
@@ -183,6 +231,13 @@ impl SessionState {
         Value::Object(body)
     }
 
+    fn is_uncommitted_stop_reason(stop_reason: &str) -> bool {
+        matches!(
+            stop_reason,
+            "error" | "aborted" | "cancelled" | "oom_kv_pages"
+        )
+    }
+
     /// Find the most recent valid assistant `response_id` strictly after any `Compaction` boundary
     /// (matching `qwen4-stateful.ts:findLatestBranchResponseId`).
     pub fn latest_response_id(&self) -> Option<&str> {
@@ -194,7 +249,7 @@ impl SessionState {
                     stop_reason,
                     ..
                 } => {
-                    if stop_reason == "error" || stop_reason == "aborted" {
+                    if Self::is_uncommitted_stop_reason(stop_reason) {
                         continue;
                     }
                     return response_id.as_deref().filter(|s| !s.is_empty());
@@ -205,38 +260,137 @@ impl SessionState {
         None
     }
 
+    fn push_entry_items(entry: &SessionEntry, input: &mut Vec<Value>) {
+        match entry {
+            SessionEntry::Notice { .. } => {}
+            SessionEntry::Compaction { summary } => {
+                input.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": format_compaction_replay(summary)
+                    }]
+                }));
+            }
+            SessionEntry::User { text } => {
+                input.push(json!({
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": text }]
+                }));
+            }
+            SessionEntry::Assistant {
+                reasoning,
+                text,
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                if Self::is_uncommitted_stop_reason(stop_reason) {
+                    return;
+                }
+                if !reasoning.is_empty() {
+                    input.push(json!({
+                        "type": "reasoning",
+                        "status": "completed",
+                        "summary": [{ "type": "summary_text", "text": reasoning }]
+                    }));
+                }
+                if !text.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{ "type": "output_text", "text": text, "annotations": [] }]
+                    }));
+                }
+                for tc in tool_calls {
+                    input.push(json!({
+                        "type": "function_call",
+                        "id": tc.fc_id,
+                        "call_id": tc.call_id,
+                        "name": tc.name,
+                        "status": "completed",
+                        "arguments": tc.arguments,
+                    }));
+                }
+            }
+            SessionEntry::ToolResult {
+                call_id,
+                output_value,
+                ..
+            } => {
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output_value,
+                }));
+            }
+        }
+    }
+
+    fn compaction_start_idx(&self) -> usize {
+        self.entries
+            .iter()
+            .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+            .unwrap_or(0)
+    }
+
     /// Build the full Responses API `input` array starting from the latest compaction boundary
     /// (exact `PI_SPEC.md` Section 4.2 + Section 6.1 format).
     pub fn build_full_input(&self) -> Vec<Value> {
-        let mut input = Vec::new();
+        let start_idx = self.compaction_start_idx();
+        let mut input = Vec::with_capacity(self.entries.len() - start_idx + 1);
         input.push(json!({
             "role": "developer",
             "content": self.system_prompt,
         }));
+        for entry in &self.entries[start_idx..] {
+            Self::push_entry_items(entry, &mut input);
+        }
+        input
+    }
 
-        let start_idx = self
-            .entries
-            .iter()
-            .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
-            .unwrap_or(0);
+    /// Build only the delta `input` items strictly after the last non-error/non-aborted assistant
+    /// turn without materializing the full conversation JSON DOM.
+    fn build_delta_input(&self) -> Vec<Value> {
+        let start_idx = self.compaction_start_idx();
+        let slice = &self.entries[start_idx..];
+        let last_asst_rel = slice.iter().rposition(|entry| match entry {
+            SessionEntry::Assistant {
+                reasoning,
+                text,
+                tool_calls,
+                stop_reason,
+                ..
+            } => {
+                !Self::is_uncommitted_stop_reason(stop_reason)
+                    && (!reasoning.is_empty() || !text.is_empty() || !tool_calls.is_empty())
+            }
+            _ => false,
+        });
+        let Some(idx) = last_asst_rel else {
+            return Vec::new();
+        };
+        let tail = &slice[idx + 1..];
+        let mut delta = Vec::with_capacity(tail.len());
+        for entry in tail {
+            Self::push_entry_items(entry, &mut delta);
+        }
+        delta
+    }
 
+    /// Estimate input token count directly from `entries` without serializing JSON DOMs.
+    fn estimate_input_tokens(&self) -> usize {
+        let mut total = (self.system_prompt.len() + 40).div_ceil(4);
+        let start_idx = self.compaction_start_idx();
         for entry in &self.entries[start_idx..] {
             match entry {
                 SessionEntry::Notice { .. } => {}
                 SessionEntry::Compaction { summary } => {
-                    input.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "input_text",
-                            "text": format_compaction_replay(summary)
-                        }]
-                    }));
+                    total += (summary.len() + 140).div_ceil(4);
                 }
                 SessionEntry::User { text } => {
-                    input.push(json!({
-                        "role": "user",
-                        "content": [{ "type": "input_text", "text": text }]
-                    }));
+                    total += (text.len() + 48).div_ceil(4);
                 }
                 SessionEntry::Assistant {
                     reasoning,
@@ -245,85 +399,56 @@ impl SessionState {
                     stop_reason,
                     ..
                 } => {
-                    if stop_reason == "error" || stop_reason == "aborted" {
+                    if Self::is_uncommitted_stop_reason(stop_reason) {
                         continue;
                     }
                     if !reasoning.is_empty() {
-                        input.push(json!({
-                            "type": "reasoning",
-                            "status": "completed",
-                            "summary": [{ "type": "summary_text", "text": reasoning }]
-                        }));
+                        total += (reasoning.len() + 72).div_ceil(4);
                     }
                     if !text.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [{ "type": "output_text", "text": text, "annotations": [] }]
-                        }));
+                        total += (text.len() + 96).div_ceil(4);
                     }
                     for tc in tool_calls {
-                        input.push(json!({
-                            "type": "function_call",
-                            "id": tc.fc_id,
-                            "call_id": tc.call_id,
-                            "name": tc.name,
-                            "status": "completed",
-                            "arguments": tc.arguments,
-                        }));
+                        total += (tc.name.len() + tc.arguments.len() + 96).div_ceil(4);
                     }
                 }
                 SessionEntry::ToolResult {
-                    call_id,
                     output_value,
+                    display_text,
                     ..
                 } => {
-                    input.push(json!({
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": output_value,
-                    }));
+                    let approx_bytes = match output_value {
+                        Value::String(s) => s.len() + 64,
+                        _ => display_text.len() + 96,
+                    };
+                    let est = approx_bytes.div_ceil(4);
+                    if self.max_tool_output_tokens > 0 {
+                        total += est.min(self.max_tool_output_tokens);
+                    } else {
+                        total += est;
+                    }
                 }
             }
         }
-        input
+        total
     }
 
     /// Build the exact Responses API request payload, using stateful `previous_response_id` delta
     /// when `resumable_prev_id` is `Some` and delta items exist after the last assistant turn.
     pub fn build_request_payload(&self, resumable_prev_id: Option<&str>) -> Value {
-        let full_input = self.build_full_input();
-        let est_input_tokens: usize = full_input
-            .iter()
-            .map(|item| {
-                let est = item.to_string().len().div_ceil(4);
-                let is_tool = item.get("type").and_then(|v| v.as_str())
-                    == Some("function_call_output")
-                    || item.get("role").and_then(|v| v.as_str()) == Some("tool");
-                if is_tool && self.max_tool_output_tokens > 0 {
-                    est.min(self.max_tool_output_tokens)
-                } else {
-                    est
-                }
-            })
-            .sum();
+        let est_input_tokens = self.estimate_input_tokens();
         let clamped_max_out =
             clamp_max_output_tokens(self.context_window, self.max_tokens, est_input_tokens);
 
         let (prev_id_to_send, input_to_send) = if let Some(prev_id) = resumable_prev_id {
-            let last_asst_idx = full_input.iter().rposition(is_assistant_payload_item);
-            let delta: Vec<Value> = match last_asst_idx {
-                Some(idx) if idx + 1 < full_input.len() => full_input[idx + 1..].to_vec(),
-                _ => Vec::new(),
-            };
+            let delta = self.build_delta_input();
             if !delta.is_empty() {
                 (Some(prev_id), delta)
             } else {
-                (None, full_input)
+                (None, self.build_full_input())
             }
         } else {
-            (None, full_input)
+            (None, self.build_full_input())
         };
 
         let clamped_effort = clamp_thinking_level(&self.thinking_level);
@@ -384,7 +509,7 @@ impl SessionState {
                     stop_reason,
                     ..
                 } => {
-                    if stop_reason == "error" || stop_reason == "aborted" {
+                    if Self::is_uncommitted_stop_reason(stop_reason) {
                         continue;
                     }
                     if !text.is_empty() {
@@ -537,19 +662,6 @@ pub fn format_compaction_replay(summary: &str) -> String {
     )
 }
 
-fn is_assistant_payload_item(item: &Value) -> bool {
-    let Some(obj) = item.as_object() else {
-        return false;
-    };
-    if obj.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-        return true;
-    }
-    matches!(
-        obj.get("type").and_then(|v| v.as_str()),
-        Some("reasoning") | Some("function_call")
-    )
-}
-
 pub fn clamp_thinking_level(level: &str) -> &'static str {
     match level.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "false" => "off",
@@ -557,7 +669,7 @@ pub fn clamp_thinking_level(level: &str) -> &'static str {
         "low" => "low",
         "medium" => "medium",
         "high" => "high",
-        "xhigh" | "max" => "high",
+        "xhigh" | "max" => "xhigh",
         _ => "medium",
     }
 }
@@ -598,6 +710,26 @@ mod tests {
         });
 
         assert_eq!(s.latest_response_id(), Some("resp_1"));
+
+        // Uncommitted server-side cancelled / oom_kv_pages turns must not shadow resp_1 or replay.
+        s.entries.push(SessionEntry::Assistant {
+            response_id: Some("resp_cancelled".into()),
+            reasoning: "partial".into(),
+            text: "partial".into(),
+            tool_calls: vec![],
+            stop_reason: "cancelled".into(),
+        });
+        s.entries.push(SessionEntry::Assistant {
+            response_id: Some("resp_oom".into()),
+            reasoning: "".into(),
+            text: "oom".into(),
+            tool_calls: vec![],
+            stop_reason: "oom_kv_pages".into(),
+        });
+        assert_eq!(s.latest_response_id(), Some("resp_1"));
+        let full_with_skipped = s.build_full_input();
+        assert!(!full_with_skipped.iter().any(|v| v.to_string().contains("oom")));
+        s.entries.truncate(s.entries.len() - 2);
 
         let delta_req = s.build_request_payload(Some("resp_1"));
         assert_eq!(delta_req["previous_response_id"], "resp_1");
@@ -652,5 +784,61 @@ mod tests {
         }
         let req = s.build_request_payload(None);
         assert_eq!(req["max_output_tokens"].as_u64(), Some(8192));
+    }
+
+    #[test]
+    fn tool_result_dedup_roundtrip_legacy_compat_and_xhigh_thinking() {
+        assert_eq!(clamp_thinking_level("xhigh"), "xhigh");
+        assert_eq!(clamp_thinking_level("max"), "xhigh");
+        assert_eq!(clamp_thinking_level("high"), "high");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = SessionState::new(
+            "qwen4-test".into(),
+            32768,
+            8192,
+            "xhigh".into(),
+            "SYS".into(),
+            vec![],
+        );
+        let payload = "BIG_TOOL_TEXT_SENTINEL".repeat(50);
+        s.entries.push(SessionEntry::User { text: "go".into() });
+        s.entries.push(SessionEntry::ToolResult {
+            call_id: "c1".into(),
+            tool_name: "read".into(),
+            output_value: Value::String(payload.clone()),
+            display_text: payload.clone(),
+            is_error: false,
+        });
+
+        let saved = s.to_saved(tmp.path(), &["read".into()], 1000);
+        let raw_json = serde_json::to_string(&saved).unwrap();
+        // Compact JSON must omit duplicated `display_text` so payload appears only once on disk.
+        assert_eq!(raw_json.matches("BIG_TOOL_TEXT_SENTINEL").count(), 50);
+        assert!(!raw_json.contains("\"display_text\""));
+
+        // Re-loading restores `display_text` transparently.
+        let reloaded = SessionState::from_saved(saved, "qwen4-test", 32768, 8192, "SYS".into(), vec![]);
+        match &reloaded.entries[1] {
+            SessionEntry::ToolResult { display_text, .. } => assert_eq!(display_text, &payload),
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // Legacy JSON containing explicit `display_text` continues to deserialize intact.
+        let legacy: SessionEntry = serde_json::from_value(json!({
+            "kind": "tool_result",
+            "call_id": "c_old",
+            "tool_name": "read",
+            "output_value": "raw_val",
+            "display_text": "custom_display",
+            "is_error": false
+        }))
+        .unwrap();
+        let mut legacy_vec = vec![legacy];
+        hydrate_session_entries(&mut legacy_vec);
+        match &legacy_vec[0] {
+            SessionEntry::ToolResult { display_text, .. } => assert_eq!(display_text, "custom_display"),
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
     }
 }

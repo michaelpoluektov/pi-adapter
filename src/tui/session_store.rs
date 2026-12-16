@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::tui::session::SessionEntry;
+use crate::tui::session::{SessionEntry, hydrate_session_entries};
 use crate::util::rand_hex;
 
 pub const SESSION_FORMAT_VERSION: u32 = 1;
@@ -107,9 +107,19 @@ fn validate_session_id(session_id: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Atomically persist a session JSON file (`<dir>/<session_id>.json`).
+/// Atomically persist a compact session JSON file (`<dir>/<session_id>.json`).
 /// Skips writing if `session.entries` has no User/Assistant/Compaction entries.
 pub fn save_session(dir: &Path, session: &SavedSession) -> Result<PathBuf, String> {
+    save_session_opts(dir, session, false)
+}
+
+/// Atomically persist a compact session JSON file (`<dir>/<session_id>.json`),
+/// optionally issuing `fsync` before atomic rename (used on explicit exit flush).
+pub fn save_session_opts(
+    dir: &Path,
+    session: &SavedSession,
+    fsync: bool,
+) -> Result<PathBuf, String> {
     let safe_id = validate_session_id(&session.session_id)?;
     let target = dir.join(format!("{safe_id}.json"));
     if !has_persistable_entries(&session.entries) {
@@ -119,7 +129,7 @@ pub fn save_session(dir: &Path, session: &SavedSession) -> Result<PathBuf, Strin
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Failed to create sessions dir {}: {e}", dir.display()))?;
 
-    let payload = serde_json::to_vec_pretty(session)
+    let payload = serde_json::to_vec(session)
         .map_err(|e| format!("Failed to serialize session {safe_id}: {e}"))?;
     let tmp_path = dir.join(format!(".{safe_id}.{}.tmp", rand_hex(4)));
 
@@ -134,7 +144,9 @@ pub fn save_session(dir: &Path, session: &SavedSession) -> Result<PathBuf, Strin
                 .mode(0o600)
                 .open(&tmp_path)?;
             f.write_all(&payload)?;
-            f.sync_all()?;
+            if fsync {
+                f.sync_all()?;
+            }
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -147,6 +159,7 @@ pub fn save_session(dir: &Path, session: &SavedSession) -> Result<PathBuf, Strin
     }
     #[cfg(not(unix))]
     {
+        let _ = fsync;
         if let Err(e) = std::fs::write(&tmp_path, &payload) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!(
@@ -168,7 +181,9 @@ pub fn save_session(dir: &Path, session: &SavedSession) -> Result<PathBuf, Strin
 
 fn read_session_file(path: &Path) -> Option<SavedSession> {
     let raw = std::fs::read(path).ok()?;
-    serde_json::from_slice::<SavedSession>(&raw).ok()
+    let mut saved = serde_json::from_slice::<SavedSession>(&raw).ok()?;
+    hydrate_session_entries(&mut saved.entries);
+    Some(saved)
 }
 
 fn canonicalize_or_self(path: &Path) -> PathBuf {

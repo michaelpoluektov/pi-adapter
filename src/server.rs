@@ -144,11 +144,13 @@ async fn handle_engine_progress(
         };
 
         let mut watch_rx = mgr.subscribe_progress();
-        let send_snap = |mgr: &crate::manager::EngineManager| -> Event {
-            progress_sse_event(mgr.is_loaded(), &mgr.current_progress())
-        };
-
-        if tx.send(send_snap(&mgr)).await.is_err() {
+        let initial_prog = mgr.current_progress();
+        let mut is_loading = initial_prog.state == "loading";
+        if tx
+            .send(progress_sse_event(mgr.is_loaded(), &initial_prog))
+            .await
+            .is_err()
+        {
             return;
         }
 
@@ -158,14 +160,19 @@ async fn handle_engine_progress(
         loop {
             tokio::select! {
                 res = watch_rx.changed() => {
-                    if res.is_err() || tx.send(send_snap(&mgr)).await.is_err() {
+                    if res.is_err() {
+                        break;
+                    }
+                    let snap = mgr.current_progress();
+                    is_loading = snap.state == "loading";
+                    if tx.send(progress_sse_event(mgr.is_loaded(), &snap)).await.is_err() {
                         break;
                     }
                 }
-                _ = ticker.tick() => {
-                    if mgr.current_progress().state == "loading"
-                        && tx.send(send_snap(&mgr)).await.is_err()
-                    {
+                _ = ticker.tick(), if is_loading => {
+                    let snap = mgr.current_progress();
+                    is_loading = snap.state == "loading";
+                    if is_loading && tx.send(progress_sse_event(mgr.is_loaded(), &snap)).await.is_err() {
                         break;
                     }
                 }
@@ -225,9 +232,11 @@ async fn handle_get_response(
     State(svc): State<Arc<ResponsesService>>,
     AxumPath(response_id): AxumPath<String>,
 ) -> Response {
-    match svc.get_response_object(&response_id) {
-        Some(obj) => json_response(200, obj),
-        None => response_not_found(&response_id),
+    let rid = response_id.clone();
+    match tokio::task::spawn_blocking(move || svc.get_response_object(&rid)).await {
+        Ok(Some(obj)) => json_response(200, obj),
+        Ok(None) => response_not_found(&response_id),
+        Err(e) => internal_error_response(e.to_string()),
     }
 }
 
@@ -235,10 +244,10 @@ async fn handle_head_response(
     State(svc): State<Arc<ResponsesService>>,
     AxumPath(response_id): AxumPath<String>,
 ) -> StatusCode {
-    if svc.get_response_object(&response_id).is_some() {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
+    match tokio::task::spawn_blocking(move || svc.is_response_resumable(&response_id)).await {
+        Ok(true) => StatusCode::OK,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -246,17 +255,18 @@ async fn handle_delete_response(
     State(svc): State<Arc<ResponsesService>>,
     AxumPath(response_id): AxumPath<String>,
 ) -> Response {
-    if svc.delete_response(&response_id) {
-        json_response(
+    let rid = response_id.clone();
+    match tokio::task::spawn_blocking(move || svc.delete_response(&rid)).await {
+        Ok(true) => json_response(
             200,
             json!({
                 "id": response_id,
                 "object": "response.deleted",
                 "deleted": true,
             }),
-        )
-    } else {
-        response_not_found(&response_id)
+        ),
+        Ok(false) => response_not_found(&response_id),
+        Err(e) => internal_error_response(e.to_string()),
     }
 }
 

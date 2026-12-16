@@ -602,9 +602,6 @@ pub fn tool_icon(name: &str) -> &'static str {
         "edit" => "~",
         "write" => "+",
         "bash" => "$",
-        "grep" => "/",
-        "find" => "?",
-        "ls" => "≡",
         "compact" => "=",
         s if s.starts_with('!') => "$",
         _ => "›",
@@ -711,7 +708,53 @@ fn render_bar_row(buf: &mut Buffer, area: Rect, ratio: f64, label: &str, fill_co
     }
 }
 
+#[derive(Debug)]
+struct CachedApprovalModal {
+    prompt: ApprovalPrompt,
+    clean_title: String,
+    raw_line_count: usize,
+    body_width: usize,
+    wrapped: Vec<Line<'static>>,
+}
+
+/// Incremental render/wrap cache for committed transcript entries and open approval modals.
+///
+/// Committed `SessionEntry` items are append-only within a session, so their markdown/diff
+/// rendering and width-aware line wrapping are reused O(1) across streaming token frames,
+/// scroll updates, and spinner ticks. Invalidates automatically on session switch, width
+/// change, thinking-visibility toggle, or entry truncation.
+#[derive(Debug, Default)]
+pub struct TranscriptRenderCache {
+    session_id: String,
+    inner_width: usize,
+    show_thinking: bool,
+    cached_entries: usize,
+    wrapped_rows: Vec<Line<'static>>,
+    cached_modal: Option<CachedApprovalModal>,
+    /// Number of committed `SessionEntry` renders performed (useful for cache-hit tests).
+    pub entry_render_count: usize,
+}
+
+impl TranscriptRenderCache {
+    pub fn clear(&mut self) {
+        self.session_id.clear();
+        self.inner_width = 0;
+        self.cached_entries = 0;
+        self.wrapped_rows.clear();
+        self.cached_modal = None;
+    }
+}
+
 pub fn render_ui(frame: &mut Frame<'_>, st: &UiViewState<'_>) -> UiRenderOutcome {
+    render_ui_cached(frame, st, "", &mut TranscriptRenderCache::default())
+}
+
+pub fn render_ui_cached(
+    frame: &mut Frame<'_>,
+    st: &UiViewState<'_>,
+    session_id: &str,
+    cache: &mut TranscriptRenderCache,
+) -> UiRenderOutcome {
     let area = frame.area();
     let is_loading = st.load_progress.state == "loading";
     let overhead_rows: u16 = 1 + if is_loading { 3 } else { 0 } + 4;
@@ -759,11 +802,13 @@ pub fn render_ui(frame: &mut Frame<'_>, st: &UiViewState<'_>) -> UiRenderOutcome
         render_load_progress(frame, pa, st);
     }
     let (total_rows, viewport_h, inner_w, offset_from_bottom, pinned) =
-        render_transcript(frame, chat_area, st);
+        render_transcript_cached(frame, chat_area, st, session_id, cache);
     let in_scroll = render_input(frame, input_area, st, &input_layout);
 
     if let Some(modal) = st.modal {
-        render_modal(frame, area, modal);
+        render_modal(frame, area, modal, &mut cache.cached_modal);
+    } else {
+        cache.cached_modal = None;
     }
 
     UiRenderOutcome {
@@ -1136,159 +1181,192 @@ fn push_user_entry(lines: &mut Vec<Line<'static>>, text: &str) {
     push_indented(lines, "  ", clean.as_ref(), fg(Color::Reset));
 }
 
-fn render_transcript(
+fn render_single_entry(entry: &SessionEntry, show_thinking: bool, lines: &mut Vec<Line<'static>>) {
+    match entry {
+        SessionEntry::User { text } => {
+            push_user_entry(lines, text);
+            lines.push(Line::from(""));
+        }
+        SessionEntry::Assistant {
+            reasoning,
+            text,
+            tool_calls,
+            stop_reason,
+            ..
+        } => {
+            push_thinking(lines, reasoning, show_thinking, None);
+            push_assistant_text(lines, text, None);
+            for tc in tool_calls {
+                push_tool_call(lines, tc);
+            }
+            if stop_reason == "incomplete" || stop_reason == "aborted" {
+                lines.push(Line::from(Span::styled(
+                    format!("  [{stop_reason}]"),
+                    fg(Color::Yellow),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        SessionEntry::ToolResult {
+            tool_name,
+            display_text,
+            is_error,
+            ..
+        } => {
+            let (tag, color) = if *is_error {
+                ("!", Color::Red)
+            } else {
+                ("·", Color::Blue)
+            };
+            let clean_name = sanitize_single_line(tool_name);
+            lines.push(Line::from(Span::styled(
+                format!("  {tag} result:{clean_name}"),
+                fg_bold(color),
+            )));
+            let clean = sanitize_for_tui_cow(display_text);
+            let mut line_iter = clean.lines();
+            for l in line_iter.by_ref().take(10) {
+                lines.push(Line::from(Span::styled(format!("    {l}"), fg(Color::Gray))));
+            }
+            let remaining = line_iter.count();
+            if remaining > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("    … (+{remaining} more lines)"),
+                    fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        SessionEntry::Compaction { summary } => {
+            lines.push(Line::from(Span::styled(
+                "── Context Compacted ──",
+                fg_bold(Color::Yellow),
+            )));
+            let clean = sanitize_for_tui_cow(summary);
+            for l in clean.lines().take(6) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {l}"),
+                    fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+        SessionEntry::Notice { text, level } => {
+            let (prefix, color) = match level {
+                NoticeLevel::Info => ("·", Color::Cyan),
+                NoticeLevel::Warning => ("!", Color::Yellow),
+                NoticeLevel::Error => ("x", Color::Red),
+            };
+            let clean = sanitize_for_tui_cow(text);
+            let mut raw_lines = clean.lines();
+            if let Some(first) = raw_lines.next()
+                && let Some(cmd) = first.strip_prefix("$ ")
+            {
+                let mut cmd_spans = vec![
+                    Span::styled(format!("{prefix} "), fg(color)),
+                    Span::styled("$ ", fg_bold(Color::Magenta)),
+                ];
+                cmd_spans.extend(highlight_bash(cmd));
+                lines.push(Line::from(cmd_spans));
+                for l in raw_lines {
+                    lines.push(Line::from(Span::styled(format!("  {l}"), fg(Color::Gray))));
+                }
+            } else {
+                for (i, l) in clean.lines().enumerate() {
+                    let p = if i == 0 {
+                        format!("{prefix} ")
+                    } else {
+                        "  ".to_string()
+                    };
+                    lines.push(Line::from(Span::styled(format!("{p}{l}"), fg(color))));
+                }
+            }
+            lines.push(Line::from(""));
+        }
+    }
+}
+
+fn render_transcript_cached(
     frame: &mut Frame<'_>,
     area: Rect,
     st: &UiViewState<'_>,
+    session_id: &str,
+    cache: &mut TranscriptRenderCache,
 ) -> (usize, usize, usize, usize, bool) {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let visible_h = area.height.saturating_sub(2) as usize;
 
+    if cache.session_id != session_id
+        || cache.inner_width != inner_width
+        || cache.show_thinking != st.show_thinking
+        || cache.cached_entries > st.entries.len()
+    {
+        cache.session_id.clear();
+        cache.session_id.push_str(session_id);
+        cache.inner_width = inner_width;
+        cache.show_thinking = st.show_thinking;
+        cache.cached_entries = 0;
+        cache.wrapped_rows.clear();
+    }
+
+    if cache.cached_entries < st.entries.len() {
+        let mut new_lines: Vec<Line<'static>> = Vec::new();
+        for entry in &st.entries[cache.cached_entries..] {
+            render_single_entry(entry, st.show_thinking, &mut new_lines);
+            cache.entry_render_count += 1;
+        }
+        cache
+            .wrapped_rows
+            .extend(wrap_styled_lines(&new_lines, inner_width));
+        cache.cached_entries = st.entries.len();
+    }
+
+    let mut tail_lines: Vec<Line<'static>> = Vec::new();
     if st.entries.is_empty() && !st.streaming.active {
-        lines.push(Line::from(Span::styled(
+        tail_lines.push(Line::from(Span::styled(
             "Ready. Type a prompt, or /help for commands and keybindings.",
             fg(Color::DarkGray),
         )));
     }
-
-    for entry in st.entries {
-        match entry {
-            SessionEntry::User { text } => {
-                push_user_entry(&mut lines, text);
-                lines.push(Line::from(""));
-            }
-            SessionEntry::Assistant {
-                reasoning,
-                text,
-                tool_calls,
-                stop_reason,
-                ..
-            } => {
-                push_thinking(&mut lines, reasoning, st.show_thinking, None);
-                push_assistant_text(&mut lines, text, None);
-                for tc in tool_calls {
-                    push_tool_call(&mut lines, tc);
-                }
-                if stop_reason == "incomplete" || stop_reason == "aborted" {
-                    lines.push(Line::from(Span::styled(
-                        format!("  [{stop_reason}]"),
-                        fg(Color::Yellow),
-                    )));
-                }
-                lines.push(Line::from(""));
-            }
-            SessionEntry::ToolResult {
-                tool_name,
-                display_text,
-                is_error,
-                ..
-            } => {
-                let (tag, color) = if *is_error {
-                    ("!", Color::Red)
-                } else {
-                    ("·", Color::Blue)
-                };
-                let clean_name = sanitize_single_line(tool_name);
-                lines.push(Line::from(Span::styled(
-                    format!("  {tag} result:{clean_name}"),
-                    fg_bold(color),
-                )));
-                let clean = sanitize_for_tui_cow(display_text);
-                let all_lines: Vec<&str> = clean.lines().collect();
-                for l in all_lines.iter().take(10) {
-                    lines.push(Line::from(Span::styled(format!("    {l}"), fg(Color::Gray))));
-                }
-                if all_lines.len() > 10 {
-                    lines.push(Line::from(Span::styled(
-                        format!("    … (+{} more lines)", all_lines.len() - 10),
-                        fg(Color::DarkGray),
-                    )));
-                }
-                lines.push(Line::from(""));
-            }
-            SessionEntry::Compaction { summary } => {
-                lines.push(Line::from(Span::styled(
-                    "── Context Compacted ──",
-                    fg_bold(Color::Yellow),
-                )));
-                let clean = sanitize_for_tui_cow(summary);
-                for l in clean.lines().take(6) {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {l}"),
-                        fg(Color::DarkGray),
-                    )));
-                }
-                lines.push(Line::from(""));
-            }
-            SessionEntry::Notice { text, level } => {
-                let (prefix, color) = match level {
-                    NoticeLevel::Info => ("·", Color::Cyan),
-                    NoticeLevel::Warning => ("!", Color::Yellow),
-                    NoticeLevel::Error => ("x", Color::Red),
-                };
-                let clean = sanitize_for_tui_cow(text);
-                let mut raw_lines = clean.lines();
-                if let Some(first) = raw_lines.next()
-                    && let Some(cmd) = first.strip_prefix("$ ")
-                {
-                    let mut cmd_spans = vec![
-                        Span::styled(format!("{prefix} "), fg(color)),
-                        Span::styled("$ ", fg_bold(Color::Magenta)),
-                    ];
-                    cmd_spans.extend(highlight_bash(cmd));
-                    lines.push(Line::from(cmd_spans));
-                    for l in raw_lines {
-                        lines.push(Line::from(Span::styled(format!("  {l}"), fg(Color::Gray))));
-                    }
-                } else {
-                    for (i, l) in clean.lines().enumerate() {
-                        let p = if i == 0 {
-                            format!("{prefix} ")
-                        } else {
-                            "  ".to_string()
-                        };
-                        lines.push(Line::from(Span::styled(format!("{p}{l}"), fg(color))));
-                    }
-                }
-                lines.push(Line::from(""));
-            }
-        }
-    }
-
     if st.streaming.active {
         let spinner = SPINNER[(st.tick as usize) % SPINNER.len()];
         push_thinking(
-            &mut lines,
+            &mut tail_lines,
             &st.streaming.reasoning,
             st.show_thinking,
             Some(spinner),
         );
         if !st.streaming.text.is_empty() {
-            push_assistant_text(&mut lines, &st.streaming.text, Some(spinner));
+            push_assistant_text(&mut tail_lines, &st.streaming.text, Some(spinner));
         } else if let Some(tool) = &st.streaming.active_tool {
             let clean_tool = sanitize_single_line(tool);
             if let Some(cmd) = clean_tool.strip_prefix('!') {
                 let mut spans = vec![Span::styled("$ running ", fg_bold(Color::Magenta))];
                 spans.extend(highlight_bash(&truncate_with_ellipsis(cmd, 80)));
                 spans.push(Span::styled(format!(" {spinner}"), fg_bold(Color::Magenta)));
-                lines.push(Line::from(spans));
+                tail_lines.push(Line::from(spans));
             } else {
-                lines.push(Line::from(Span::styled(
+                tail_lines.push(Line::from(Span::styled(
                     format!("{} running {clean_tool} {spinner}", tool_icon(&clean_tool)),
                     fg_bold(Color::Magenta),
                 )));
             }
         } else if st.streaming.reasoning.is_empty() {
-            lines.push(Line::from(Span::styled(
+            tail_lines.push(Line::from(Span::styled(
                 format!("{spinner} Generating…"),
                 fg(Color::Yellow),
             )));
         }
     }
 
-    let inner_width = area.width.saturating_sub(2).max(1) as usize;
-    let visible_h = area.height.saturating_sub(2) as usize;
-    let wrapped = wrap_styled_lines(&lines, inner_width);
-    let total_rows = wrapped.len();
+    let tail_wrapped = if tail_lines.is_empty() {
+        Vec::new()
+    } else {
+        wrap_styled_lines(&tail_lines, inner_width)
+    };
+
+    let committed_len = cache.wrapped_rows.len();
+    let total_rows = committed_len + tail_wrapped.len();
     let max_scroll = total_rows.saturating_sub(visible_h);
     let (top_row, effective_offset, effective_pinned) =
         st.scroll.resolve(total_rows, visible_h, inner_width);
@@ -1309,7 +1387,12 @@ fn render_transcript(
     if inner.width > 0 && inner.height > 0 {
         frame.buffer_mut().set_style(inner, reset_bg());
         let end_row = (top_row + visible_h).min(total_rows);
-        for (row_idx, line) in wrapped[top_row..end_row].iter().enumerate() {
+        for (row_idx, abs_row) in (top_row..end_row).enumerate() {
+            let line = if abs_row < committed_len {
+                &cache.wrapped_rows[abs_row]
+            } else {
+                &tail_wrapped[abs_row - committed_len]
+            };
             let row_rect = Rect {
                 x: inner.x,
                 y: inner.y + row_idx as u16,
@@ -1440,9 +1523,15 @@ fn render_input(
     in_scroll
 }
 
-fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
+fn render_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &ActiveModal,
+    cached_modal: &mut Option<CachedApprovalModal>,
+) {
     match modal {
         ActiveModal::LowRam { check, selected } => {
+            *cached_modal = None;
             let avail = fmt_gib_mib(check.mem_available_mib);
             let need = fmt_gib_mib(check.threshold_mib);
             let model = fmt_gib_mib(check.required_mib);
@@ -1501,16 +1590,46 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
             );
         }
         ActiveModal::ApproveTool { prompt } => {
-            let clean_prompt = ApprovalPrompt {
-                tool_name: sanitize_single_line(&prompt.tool_name),
-                title: sanitize_single_line(&prompt.title),
-                message: sanitize_for_tui(&prompt.message),
+            let needs_rebuild = match cached_modal {
+                Some(c) if c.prompt == *prompt => {
+                    let height = (c.raw_line_count as u16 + 6).clamp(9, 26);
+                    let popup = centered_rect(76, height, area);
+                    let body_w = popup.width.saturating_sub(2) as usize;
+                    c.body_width != body_w
+                }
+                _ => true,
             };
-            let body = render_approval_message(&clean_prompt);
-            let height = (body.lines.len() as u16 + 6).clamp(9, 26);
+
+            if needs_rebuild {
+                let clean_prompt = ApprovalPrompt {
+                    tool_name: sanitize_single_line(&prompt.tool_name),
+                    title: sanitize_single_line(&prompt.title),
+                    message: sanitize_for_tui(&prompt.message),
+                };
+                let body = render_approval_message(&clean_prompt);
+                let raw_line_count = body.lines.len();
+                let height = (raw_line_count as u16 + 6).clamp(9, 26);
+                let popup = centered_rect(76, height, area);
+                let body_width = popup.width.saturating_sub(2) as usize;
+                let wrapped = if body_width > 0 {
+                    wrap_styled_lines(&body.lines, body_width)
+                } else {
+                    Vec::new()
+                };
+                *cached_modal = Some(CachedApprovalModal {
+                    prompt: prompt.clone(),
+                    clean_title: clean_prompt.title,
+                    raw_line_count,
+                    body_width,
+                    wrapped,
+                });
+            }
+
+            let entry = cached_modal.as_ref().unwrap();
+            let height = (entry.raw_line_count as u16 + 6).clamp(9, 26);
             let popup = centered_rect(76, height, area);
             frame.render_widget(Clear, popup);
-            let block = bordered_block(Color::Magenta).title(format!(" {} ", clean_prompt.title));
+            let block = bordered_block(Color::Magenta).title(format!(" {} ", entry.clean_title));
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
 
@@ -1521,8 +1640,12 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &ActiveModal) {
 
             if rows[0].width > 0 && rows[0].height > 0 {
                 frame.buffer_mut().set_style(rows[0], reset_bg());
-                let wrapped = wrap_styled_lines(&body.lines, rows[0].width as usize);
-                for (row_idx, line) in wrapped.iter().take(rows[0].height as usize).enumerate() {
+                for (row_idx, line) in entry
+                    .wrapped
+                    .iter()
+                    .take(rows[0].height as usize)
+                    .enumerate()
+                {
                     frame.render_widget(
                         line,
                         Rect {
@@ -1873,5 +1996,89 @@ mod tests {
 
         let lay_exact = layout_input("你好", 2, 4);
         assert_eq!((lay_exact.rows.len(), lay_exact.cursor_row, lay_exact.cursor_col), (2, 1, 0));
+    }
+
+    #[test]
+    fn transcript_render_cache_reuses_committed_entries_and_invalidates_cleanly() {
+        let mut entries = make_long_thinking_entries();
+        let mut streaming = StreamingView {
+            active: true,
+            reasoning: "streaming thought...".into(),
+            text: "streaming reply".into(),
+            active_tool: None,
+        };
+        let mut cache = TranscriptRenderCache::default();
+        let prog = LoadProgressSnapshot::default();
+        let metrics = ClientMetrics {
+            max_ctx: 32768,
+            ..ClientMetrics::default()
+        };
+
+        let draw_cached = |size: (u16, u16),
+                           ents: &[SessionEntry],
+                           st_view: &StreamingView,
+                           show_thinking: bool,
+                           sid: &str,
+                           tick: u64,
+                           c: &mut TranscriptRenderCache|
+         -> (UiRenderOutcome, Buffer) {
+            let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+            let mut out = UiRenderOutcome::default();
+            term.draw(|f| {
+                let view = UiViewState {
+                    model_id: "qwen4-test",
+                    thinking_level: "high",
+                    engine_loaded: true,
+                    load_progress: &prog,
+                    metrics: &metrics,
+                    max_ctx: 32768,
+                    entries: ents,
+                    streaming: st_view,
+                    show_thinking,
+                    scroll: TranscriptScrollState::default(),
+                    input: "",
+                    cursor_chars: 0,
+                    input_scroll_row: 0,
+                    modal: None,
+                    tick,
+                };
+                out = render_ui_cached(f, &view, sid, c);
+            })
+            .unwrap();
+            (out, term.backend().buffer().clone())
+        };
+
+        // Initial render renders all 2 committed entries once.
+        let (out1, buf1) = draw_cached((80, 24), &entries, &streaming, true, "sess-1", 0, &mut cache);
+        assert_eq!(cache.entry_render_count, 2);
+
+        // Streaming delta + spinner tick redraws MUST NOT re-render committed entries.
+        streaming.text.push_str(" more tokens");
+        let (out2, buf2) = draw_cached((80, 24), &entries, &streaming, true, "sess-1", 3, &mut cache);
+        assert_eq!(cache.entry_render_count, 2);
+        assert!(out2.transcript_total_rows >= out1.transcript_total_rows);
+
+        // Cached output matches fresh uncached render byte-for-byte.
+        let mut fresh = TranscriptRenderCache::default();
+        let (_, buf2_fresh) =
+            draw_cached((80, 24), &entries, &streaming, true, "sess-1", 3, &mut fresh);
+        assert_eq!(buf_rows(&buf2), buf_rows(&buf2_fresh));
+        assert_clean_buffer(&buf1);
+        assert_clean_buffer(&buf2);
+
+        // Appending 1 entry renders only the newly appended entry (+1, not +3).
+        entries.push(SessionEntry::User {
+            text: "Follow up".into(),
+        });
+        draw_cached((80, 24), &entries, &streaming, true, "sess-1", 4, &mut cache);
+        assert_eq!(cache.entry_render_count, 3);
+
+        // Toggling show_thinking, changing width, or switching session invalidates & rebuilds.
+        draw_cached((80, 24), &entries, &streaming, false, "sess-1", 4, &mut cache);
+        assert_eq!(cache.entry_render_count, 6);
+        draw_cached((60, 24), &entries, &streaming, false, "sess-1", 4, &mut cache);
+        assert_eq!(cache.entry_render_count, 9);
+        draw_cached((60, 24), &entries, &streaming, false, "sess-2", 4, &mut cache);
+        assert_eq!(cache.entry_render_count, 12);
     }
 }

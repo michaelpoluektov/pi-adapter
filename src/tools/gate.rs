@@ -11,7 +11,7 @@ use crate::tools::sandbox::{
 };
 use crate::tools::{SessionToolEnv, ToolExecResult, execute_tool};
 
-pub const READ_ONLY_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
+pub const READ_ONLY_TOOLS: &[&str] = &["read"];
 
 pub fn is_read_only_tool(tool_name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&tool_name)
@@ -261,9 +261,7 @@ mod tests {
 
     #[test]
     fn gate_allows_read_only_and_blocks_writes_headless() {
-        for ro in ["read", "grep", "find", "ls"] {
-            assert_eq!(check_tool_gate(ro, &json!({}), false, false), GateDecision::Allow);
-        }
+        assert_eq!(check_tool_gate("read", &json!({}), false, false), GateDecision::Allow);
         match check_tool_gate("bash", &json!({"command": "rm -rf /"}), false, false) {
             GateDecision::Block(msg) => {
                 assert_eq!(

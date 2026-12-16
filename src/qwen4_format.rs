@@ -82,11 +82,11 @@ fn format_tool_truncation_marker(
     }
     if let Some((total_lines, head_lines, tail_lines, omitted_lines)) = line_stats {
         format!(
-            "\n\n[... {omitted_tokens} tokens ({omitted_lines} lines) truncated; tool output capped at {max_tokens} tokens (original: {orig_tokens} tokens, {total_lines} lines; kept first {head_lines} and last {tail_lines} lines). Use read with offset/limit, grep, or narrower command output to inspect omitted sections. ...]\n\n"
+            "\n\n[... {omitted_tokens} tokens ({omitted_lines} lines) truncated; tool output capped at {max_tokens} tokens (original: {orig_tokens} tokens, {total_lines} lines; kept first {head_lines} and last {tail_lines} lines). Use read with offset/limit or narrower command output to inspect omitted sections. ...]\n\n"
         )
     } else {
         format!(
-            "\n\n[... {omitted_tokens} tokens truncated; tool output capped at {max_tokens} tokens (original: {orig_tokens} tokens). Use read with offset/limit, grep, or narrower command output to inspect omitted sections. ...]\n\n"
+            "\n\n[... {omitted_tokens} tokens truncated; tool output capped at {max_tokens} tokens (original: {orig_tokens} tokens). Use read with offset/limit or narrower command output to inspect omitted sections. ...]\n\n"
         )
     }
 }
@@ -100,15 +100,17 @@ pub fn cap_tool_text_tokens(
     text: &str,
     max_tokens: usize,
 ) -> (Vec<u32>, Option<ToolTruncationEvent>) {
-    let full_ids = tok.encode_data(text);
+    let (full_ids, offsets) = tok.encode_data_with_offsets(text);
     if max_tokens == 0 || full_ids.len() <= max_tokens {
         return (full_ids, None);
     }
 
     let orig_tokens = full_ids.len();
     let total_lines = count_lines_exact(text);
-    let worst_line_stats = (total_lines > 1).then_some((total_lines, total_lines, total_lines, total_lines));
-    let worst_marker = format_tool_truncation_marker(max_tokens, orig_tokens, orig_tokens, worst_line_stats);
+    let worst_line_stats =
+        (total_lines > 1).then_some((total_lines, total_lines, total_lines, total_lines));
+    let worst_marker =
+        format_tool_truncation_marker(max_tokens, orig_tokens, orig_tokens, worst_line_stats);
     let marker_reserve = tok.encode_data(&worst_marker).len() + 4;
     if marker_reserve >= max_tokens {
         let kept = full_ids[..max_tokens].to_vec();
@@ -126,26 +128,25 @@ pub fn cap_tool_text_tokens(
     let content_budget = max_tokens - marker_reserve;
     let head_budget = (content_budget * 40) / 100;
     let tail_budget = content_budget - head_budget;
+    let has_offsets = offsets.len() == orig_tokens;
 
-    // 1. Maximal UTF-8-aligned head prefix fitting within `head_budget` tokens.
+    // 1. Maximal UTF-8-aligned head prefix fitting within `head_budget` tokens (O(1) via offsets).
     let mut head_end = 0usize;
     if head_budget > 0 {
-        let (mut lo, mut hi) = (0usize, text.len());
-        while lo < hi {
-            let mut mid = text.floor_char_boundary(lo + (hi - lo).div_ceil(2));
-            if mid <= lo {
-                mid = text.ceil_char_boundary(lo + 1);
-                if mid > hi {
-                    break;
-                }
-            }
-            if tok.encode_data(&text[..mid]).len() <= head_budget {
-                lo = mid;
+        if has_offsets {
+            if head_budget >= orig_tokens {
+                head_end = text.len();
             } else {
-                hi = text.floor_char_boundary(mid.saturating_sub(1));
+                let mut k = head_budget;
+                while k > 0 && offsets[k].0 == offsets[k - 1].0 {
+                    k -= 1;
+                }
+                head_end = text.floor_char_boundary(offsets[k].0.min(text.len()));
             }
+        } else {
+            let approx = (text.len().saturating_mul(head_budget) / orig_tokens.max(1)).min(text.len());
+            head_end = text.floor_char_boundary(approx);
         }
-        head_end = lo;
     }
 
     // Snap head cleanly to a newline boundary when doing so keeps at least half the head slice.
@@ -162,22 +163,31 @@ pub fn cap_tool_text_tokens(
     // 2. Maximal UTF-8-aligned tail suffix (disjoint from head) fitting within `tail_budget` tokens.
     let mut tail_start = text.len();
     if tail_budget > 0 && head_end < text.len() {
-        let (mut lo, mut hi) = (head_end, text.len());
-        while lo < hi {
-            let mut mid = text.ceil_char_boundary(lo + (hi - lo) / 2);
-            if mid >= hi {
-                mid = text.floor_char_boundary(hi.saturating_sub(1));
-                if mid < lo {
-                    break;
-                }
-            }
-            if tok.encode_data(&text[mid..]).len() <= tail_budget {
-                hi = mid;
+        if has_offsets {
+            let first_tail_tok = orig_tokens.saturating_sub(tail_budget);
+            if first_tail_tok == 0 {
+                tail_start = head_end;
             } else {
-                lo = text.ceil_char_boundary(mid + 1);
+                let cut = offsets[first_tail_tok - 1].1.min(text.len());
+                let mut k = first_tail_tok;
+                while k < offsets.len() && offsets[k].0 < cut {
+                    k += 1;
+                }
+                let raw_start = if k < offsets.len() {
+                    offsets[k].0.max(cut)
+                } else {
+                    text.len()
+                };
+                tail_start = text
+                    .ceil_char_boundary(raw_start.min(text.len()))
+                    .max(head_end);
             }
+        } else {
+            let approx = text.len().saturating_sub(
+                (text.len().saturating_mul(tail_budget) / orig_tokens.max(1)).min(text.len()),
+            );
+            tail_start = text.ceil_char_boundary(approx).max(head_end);
         }
-        tail_start = hi.max(head_end);
     }
 
     // Snap tail cleanly to a line start when doing so keeps at least half the tail slice.
@@ -195,17 +205,33 @@ pub fn cap_tool_text_tokens(
     }
 
     let (mut head, mut tail) = (&text[..head_end], &text[tail_start..]);
+    let mut cur_tail_start = tail_start;
 
-    let build_ids = |h: &str, t: &str, h_snap: bool, t_snap: bool| -> Vec<u32> {
-        let kept_tokens = tok.encode_data(h).len() + tok.encode_data(t).len();
+    let build_ids = |h: &str, t: &str, t_start: usize, h_snap: bool, t_snap: bool| -> Vec<u32> {
+        let kept_tokens = if has_offsets {
+            let h_toks = offsets.partition_point(|&(_, e)| e <= h.len());
+            let t_toks = if t.is_empty() {
+                0
+            } else {
+                offsets
+                    .len()
+                    .saturating_sub(offsets.partition_point(|&(s, _)| s < t_start))
+            };
+            h_toks + t_toks
+        } else {
+            tok.encode_data(h).len() + tok.encode_data(t).len()
+        };
         let omitted_tokens = orig_tokens.saturating_sub(kept_tokens).max(1);
-        let line_stats = (total_lines > 1 && h_snap && t_snap).then(|| {
-            let hl = count_lines_exact(h);
-            let tl = count_lines_exact(t);
-            let om = total_lines.saturating_sub(hl + tl);
-            (om > 0).then_some((total_lines, hl, tl, om))
-        }).flatten();
-        let marker = format_tool_truncation_marker(max_tokens, orig_tokens, omitted_tokens, line_stats);
+        let line_stats = (total_lines > 1 && h_snap && t_snap)
+            .then(|| {
+                let hl = count_lines_exact(h);
+                let tl = count_lines_exact(t);
+                let om = total_lines.saturating_sub(hl + tl);
+                (om > 0).then_some((total_lines, hl, tl, om))
+            })
+            .flatten();
+        let marker =
+            format_tool_truncation_marker(max_tokens, orig_tokens, omitted_tokens, line_stats);
         let mut combined = String::with_capacity(h.len() + marker.len() + t.len());
         combined.push_str(h);
         combined.push_str(&marker);
@@ -213,7 +239,7 @@ pub fn cap_tool_text_tokens(
         tok.encode_data(&combined)
     };
 
-    let mut final_ids = build_ids(head, tail, head_snapped, tail_snapped);
+    let mut final_ids = build_ids(head, tail, cur_tail_start, head_snapped, tail_snapped);
 
     // Defensive safety loop: BPE boundary merges can occasionally shift length by 1-2 tokens.
     for _ in 0..16 {
@@ -225,12 +251,14 @@ pub fn cap_tool_text_tokens(
             head = &head[..head.floor_char_boundary(head.len().saturating_sub(step))];
             head_snapped = false;
         } else if !tail.is_empty() {
-            tail = &tail[tail.ceil_char_boundary(step.min(tail.len()))..];
+            let adv = tail.ceil_char_boundary(step.min(tail.len()));
+            tail = &tail[adv..];
+            cur_tail_start = cur_tail_start.saturating_add(adv).min(text.len());
             tail_snapped = false;
         } else {
             break;
         }
-        final_ids = build_ids(head, tail, head_snapped, tail_snapped);
+        final_ids = build_ids(head, tail, cur_tail_start, head_snapped, tail_snapped);
     }
 
     if final_ids.len() > max_tokens {
@@ -1153,6 +1181,7 @@ enum ParserState {
     Thinking,
     Text,
     ToolCall,
+    AfterToolCall,
 }
 
 pub struct Qwen4StreamParser {
@@ -1160,6 +1189,7 @@ pub struct Qwen4StreamParser {
     dec: IncrementalUtf8Decoder,
     state: ParserState,
     tool_buf: String,
+    pending_ws_after_tool: String,
     pub reasoning_tokens: u64,
     tool_schemas: HashMap<String, Value>,
 }
@@ -1194,6 +1224,7 @@ impl Qwen4StreamParser {
                 ParserState::Text
             },
             tool_buf: String::new(),
+            pending_ws_after_tool: String::new(),
             reasoning_tokens: 0,
             tool_schemas,
         }
@@ -1207,6 +1238,7 @@ impl Qwen4StreamParser {
         }
         if tid == self.tok.id_think_start() {
             self.flush_decoder(&mut events);
+            self.pending_ws_after_tool.clear();
             self.state = ParserState::Thinking;
             return events;
         }
@@ -1219,6 +1251,7 @@ impl Qwen4StreamParser {
         }
         if tid == self.tok.id_tool_call_start() {
             self.flush_decoder(&mut events);
+            self.pending_ws_after_tool.clear();
             self.state = ParserState::ToolCall;
             self.tool_buf.clear();
             return events;
@@ -1226,7 +1259,7 @@ impl Qwen4StreamParser {
         if tid == self.tok.id_tool_call_end() {
             let tail = self.dec.flush();
             self.tool_buf.push_str(&tail);
-            self.flush_tool_buf(&mut events);
+            self.flush_tool_buf(&mut events, true);
             return events;
         }
 
@@ -1247,16 +1280,22 @@ impl Qwen4StreamParser {
         }
     }
 
-    fn flush_tool_buf(&mut self, events: &mut Vec<StreamEvent>) {
+    fn flush_tool_buf(&mut self, events: &mut Vec<StreamEvent>, parse_calls: bool) {
         if self.state != ParserState::ToolCall {
             return;
         }
         let body = std::mem::take(&mut self.tool_buf);
+        if parse_calls {
+            let parsed = parse_tool_call_body(&body, &self.tool_schemas);
+            if !parsed.is_empty() {
+                self.state = ParserState::AfterToolCall;
+                self.pending_ws_after_tool.clear();
+                events.extend(parsed.into_iter().map(StreamEvent::ToolCall));
+                return;
+            }
+        }
         self.state = ParserState::Text;
-        let parsed = parse_tool_call_body(&body, &self.tool_schemas);
-        if !parsed.is_empty() {
-            events.extend(parsed.into_iter().map(StreamEvent::ToolCall));
-        } else if !body.trim().is_empty() {
+        if !body.trim().is_empty() {
             events.push(StreamEvent::TextDelta(body));
         }
     }
@@ -1266,13 +1305,34 @@ impl Qwen4StreamParser {
             ParserState::Thinking => events.push(StreamEvent::ReasoningDelta(chunk)),
             ParserState::Text => events.push(StreamEvent::TextDelta(chunk)),
             ParserState::ToolCall => self.tool_buf.push_str(&chunk),
+            ParserState::AfterToolCall => {
+                if chunk.chars().all(char::is_whitespace) {
+                    self.pending_ws_after_tool.push_str(&chunk);
+                } else {
+                    self.state = ParserState::Text;
+                    let mut combined = std::mem::take(&mut self.pending_ws_after_tool);
+                    combined.push_str(&chunk);
+                    events.push(StreamEvent::TextDelta(combined));
+                }
+            }
         }
     }
 
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         self.flush_decoder(&mut events);
-        self.flush_tool_buf(&mut events);
+        self.pending_ws_after_tool.clear();
+        self.flush_tool_buf(&mut events, true);
+        events
+    }
+
+    /// Finish an incomplete/truncated decode (`max_output_tokens`, `oom`, `cancel`):
+    /// flushes pending UTF-8 bytes without parsing an unclosed `<tool_call>` block as a valid call.
+    pub fn finish_incomplete(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        self.flush_decoder(&mut events);
+        self.pending_ws_after_tool.clear();
+        self.flush_tool_buf(&mut events, false);
         events
     }
 }
@@ -1589,5 +1649,66 @@ mod tests {
             assert!(suffix_decoded.contains("Look at this"));
             assert!(suffix_decoded.contains("Mid-conversation system note"));
         }
+    }
+
+    #[test]
+    fn stream_parser_suppresses_inter_tool_whitespace_and_drops_unclosed_tool_on_incomplete() {
+        let tok = Qwen4Tokenizer::mini_byte();
+
+        // Consecutive <tool_call> blocks separated by "\n\n" must emit 0 spurious TextDeltas.
+        let mut parser = Qwen4StreamParser::new(tok.clone(), true, None);
+        let mut ids = tok.encode_data("plan");
+        ids.push(tok.id_think_end());
+        ids.push(tok.id_tool_call_start());
+        ids.extend(tok.encode_data("\n<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>\n"));
+        ids.push(tok.id_tool_call_end());
+        ids.extend(tok.encode_data("\n\n  "));
+        ids.push(tok.id_tool_call_start());
+        ids.extend(tok.encode_data("\n<function=read>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n"));
+        ids.push(tok.id_tool_call_end());
+        ids.extend(tok.encode_data("\n"));
+        ids.push(tok.id_im_end());
+
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for tid in ids {
+            for ev in parser.push_token(tid) {
+                match ev {
+                    StreamEvent::TextDelta(s) => text.push_str(&s),
+                    StreamEvent::ToolCall(tc) => calls.push(tc),
+                    _ => {}
+                }
+            }
+        }
+        for ev in parser.finish() {
+            match ev {
+                StreamEvent::TextDelta(s) => text.push_str(&s),
+                StreamEvent::ToolCall(tc) => calls.push(tc),
+                _ => {}
+            }
+        }
+        assert!(text.is_empty(), "expected no spurious whitespace text, got {text:?}");
+        assert_eq!(calls.len(), 2);
+
+        // Truncated/incomplete decode inside an unclosed <tool_call> must NOT emit a partial tool call.
+        let mut p2 = Qwen4StreamParser::new(tok.clone(), false, None);
+        let mut trunc_ids = vec![tok.id_tool_call_start()];
+        trunc_ids.extend(tok.encode_data(
+            "\n<function=write>\n<parameter=path>\nfoo.txt\n</parameter>\n<parameter=content>\npartial",
+        ));
+        let mut trunc_calls = Vec::new();
+        for tid in trunc_ids {
+            for ev in p2.push_token(tid) {
+                if let StreamEvent::ToolCall(tc) = ev {
+                    trunc_calls.push(tc);
+                }
+            }
+        }
+        for ev in p2.finish_incomplete() {
+            if let StreamEvent::ToolCall(tc) = ev {
+                trunc_calls.push(tc);
+            }
+        }
+        assert!(trunc_calls.is_empty(), "unclosed tool_call must be dropped on incomplete finish");
     }
 }

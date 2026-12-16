@@ -250,6 +250,17 @@ impl DaemonClient {
         .await
     }
 
+    /// Delete a stored response (`DELETE /v1/responses/{id}`) to release ephemeral state.
+    pub async fn delete_response(&self, response_id: &str) -> bool {
+        let enc = percent_encode_segment(response_id);
+        self.request_ok_status(
+            Method::DELETE,
+            &format!("/responses/{enc}"),
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
     /// Pre-warm slot 0 with the deterministic system-prompt + tools prefix (`POST /v1/responses/warmup`).
     pub async fn warmup_prefix(&self, payload: &Value) -> Result<Value, String> {
         let (status, body) = self
@@ -398,21 +409,39 @@ impl SseLineDecoder {
 
     fn push(&mut self, bytes: &[u8], mut on_data: impl FnMut(&str, &str) -> bool) -> bool {
         self.buf.extend_from_slice(bytes);
-        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-            let raw: Vec<u8> = self.buf.drain(..=nl).collect();
-            let line_owned = String::from_utf8_lossy(&raw);
-            let line = line_owned.trim_end_matches(['\r', '\n']);
+        let mut start = 0usize;
+        let mut keep_going = true;
+        while let Some(rel_nl) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let nl = start + rel_nl;
+            let mut end = nl;
+            if end > start && self.buf[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let slice = &self.buf[start..end];
+            start = nl + 1;
+            let line_cow = match std::str::from_utf8(slice) {
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                Err(_) => String::from_utf8_lossy(slice),
+            };
+            let line = line_cow.as_ref();
             if line.is_empty() {
                 self.event.clear();
             } else if let Some(ev) = line.strip_prefix("event:") {
-                self.event = ev.trim().to_string();
+                self.event.clear();
+                self.event.push_str(ev.trim());
             } else if let Some(data) = line.strip_prefix("data:")
                 && !on_data(&self.event, data.trim())
             {
-                return false;
+                keep_going = false;
+                break;
             }
         }
-        true
+        if start == self.buf.len() {
+            self.buf.clear();
+        } else if start > 0 {
+            self.buf.drain(..start);
+        }
+        keep_going
     }
 }
 

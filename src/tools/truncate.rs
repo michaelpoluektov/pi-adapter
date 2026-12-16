@@ -1,6 +1,5 @@
 pub const DEFAULT_MAX_LINES: usize = 2000;
 pub const DEFAULT_MAX_BYTES: usize = 51_200; // 50 * 1024
-pub const GREP_MAX_LINE_LENGTH: usize = 500;
 
 pub fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
@@ -169,14 +168,6 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
         first_line_exceeds_limit: false,
         last_line_partial,
     }
-}
-
-pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
-    if line.chars().count() <= max_chars {
-        return (line.to_string(), false);
-    }
-    let prefix: String = line.chars().take(max_chars).collect();
-    (format!("{prefix}... [truncated]"), true)
 }
 
 #[cfg(test)]

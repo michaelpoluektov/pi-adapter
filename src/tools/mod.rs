@@ -4,7 +4,6 @@ pub mod gate;
 pub mod path_utils;
 pub mod read;
 pub mod sandbox;
-pub mod search;
 pub mod truncate;
 pub mod write;
 
@@ -99,10 +98,7 @@ pub struct SessionToolEnv {
 }
 
 pub fn is_known_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read" | "bash" | "edit" | "write" | "grep" | "find" | "ls"
-    )
+    matches!(name, "read" | "bash" | "edit" | "write")
 }
 
 pub fn prepare_tool_arguments(name: &str, args: &Value) -> Value {
@@ -121,9 +117,6 @@ pub fn tool_definitions_for(selected_tools: &[String]) -> Vec<Value> {
             "bash" => out.push(bash::tool_definition()),
             "edit" => out.push(edit::tool_definition()),
             "write" => out.push(write::tool_definition()),
-            "grep" => out.push(search::grep_tool_definition()),
-            "find" => out.push(search::find_tool_definition()),
-            "ls" => out.push(search::ls_tool_definition()),
             _ => {}
         }
     }
@@ -155,9 +148,6 @@ pub async fn execute_tool(
         "write" => run_blocking_tool("write", args, cwd, write::execute).await,
         "edit" => run_blocking_tool("edit", args, cwd, edit::execute).await,
         "bash" => bash::execute(args, cwd, session_env, abort).await,
-        "grep" => run_blocking_tool("grep", args, cwd, search::execute_grep).await,
-        "find" => run_blocking_tool("find", args, cwd, search::execute_find).await,
-        "ls" => run_blocking_tool("ls", args, cwd, search::execute_ls).await,
         other => ToolExecResult::err(format!("Tool {other} not found")),
     }
 }

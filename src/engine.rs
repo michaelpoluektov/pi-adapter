@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -410,7 +410,7 @@ fn infer_stderr_stage(line: &str) -> Option<&'static str> {
 }
 
 struct AbortWatcherGuard {
-    done: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -422,20 +422,25 @@ impl AbortWatcherGuard {
     ) -> Option<Self> {
         let abort = Arc::clone(abort?);
         let stdin = Arc::clone(stdin);
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_bg = Arc::clone(&done);
         let handle = thread::spawn(move || {
-            while !done_bg.load(Ordering::Relaxed) {
+            let (lock, cv) = &*done_bg;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
                 if abort.load(Ordering::Relaxed) {
-                    if let Ok(mut guard) = stdin.lock()
-                        && let Some(writer) = guard.as_mut()
-                    {
+                    drop(finished);
+                    let mut guard = stdin.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(writer) = guard.as_mut() {
                         let _ = writeln!(writer, "STOP {slot}");
                         let _ = writer.flush();
                     }
                     return;
                 }
-                thread::sleep(Duration::from_millis(20));
+                let (guard, _) = cv
+                    .wait_timeout(finished, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = guard;
             }
         });
         Some(Self {
@@ -447,7 +452,12 @@ impl AbortWatcherGuard {
 
 impl Drop for AbortWatcherGuard {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*self.done;
+        {
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            cv.notify_one();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -481,6 +491,22 @@ impl SubprocessEngine {
             .stderr(Stdio::piped());
         for (k, v) in &cfg.env {
             cmd.env(k, v);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -778,19 +804,19 @@ impl EngineClient for SubprocessEngine {
             .lock()
             .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
 
-        let mut parts = Vec::with_capacity(images.len() + 3);
-        parts.push("PREFILL".to_string());
-        parts.push(slot.to_string());
+        let mut cmd = String::with_capacity(32 + images.len() * 64 + ids.len() * 7);
+        let _ = write!(&mut cmd, "PREFILL {slot}");
         for img in images {
-            parts.push(format!("image={}", pct_encode_path(Path::new(img))));
+            let _ = write!(&mut cmd, " image={}", pct_encode_path(Path::new(img)));
         }
-        parts.push(
-            ids.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        self.send_line(&parts.join(" "))?;
+        cmd.push(' ');
+        for (idx, &tid) in ids.iter().enumerate() {
+            if idx > 0 {
+                cmd.push(',');
+            }
+            let _ = write!(&mut cmd, "{tid}");
+        }
+        self.send_line(&cmd)?;
 
         let _watcher = AbortWatcherGuard::start(&self.stdin, slot, abort);
 
@@ -798,13 +824,14 @@ impl EngineClient for SubprocessEngine {
             let line = self.readline_locked(&mut io)?;
             if let Some(rest) = line.strip_prefix("PP ") {
                 // PP <done> <total> <ms> <tps>
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() >= 4
+                let mut it = rest.split_whitespace();
+                if let (Some(s0), Some(s1), Some(s2), Some(s3)) =
+                    (it.next(), it.next(), it.next(), it.next())
                     && let (Ok(done), Ok(total), Ok(_ms), Ok(tps)) = (
-                        toks[0].parse::<usize>(),
-                        toks[1].parse::<usize>(),
-                        toks[2].parse::<f64>(),
-                        toks[3].parse::<f64>(),
+                        s0.parse::<usize>(),
+                        s1.parse::<usize>(),
+                        s2.parse::<f64>(),
+                        s3.parse::<f64>(),
                     )
                     && let Some(cb) = on_progress.as_deref_mut()
                 {
@@ -812,12 +839,14 @@ impl EngineClient for SubprocessEngine {
                 }
             } else if let Some(rest) = line.strip_prefix("PREFILLED ") {
                 // PREFILLED <slot> <pos> <ms> <tps>
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() >= 4 {
+                let mut it = rest.split_whitespace();
+                if let (Some(_s0), Some(s1), Some(s2), Some(s3)) =
+                    (it.next(), it.next(), it.next(), it.next())
+                {
                     return Ok(PrefillResult {
-                        pos: toks[1].parse().unwrap_or(0),
-                        ms: toks[2].parse().unwrap_or(0.0),
-                        tps: toks[3].parse().unwrap_or(0.0),
+                        pos: s1.parse().unwrap_or(0),
+                        ms: s2.parse().unwrap_or(0.0),
+                        tps: s3.parse().unwrap_or(0.0),
                     });
                 }
                 return Err(EngineError::generic(format!(
@@ -853,9 +882,10 @@ impl EngineClient for SubprocessEngine {
         loop {
             let line = self.readline_locked(&mut io)?;
             if let Some(rest) = line.strip_prefix("T ") {
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() >= 2
-                    && let Ok(tid) = toks[1].parse::<u32>()
+                if let Some(tid) = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u32>().ok())
                 {
                     tokens.push(tid);
                     if let Some(cb) = on_token.as_deref_mut() {
@@ -864,14 +894,16 @@ impl EngineClient for SubprocessEngine {
                 }
             } else if let Some(rest) = line.strip_prefix("DONE ") {
                 // DONE <slot> <made> <decode_ms> <finish>
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() >= 4 {
-                    let made = toks[1].parse::<usize>().unwrap_or(tokens.len());
-                    let dec_ms = toks[2].parse::<f64>().unwrap_or(0.0);
+                let mut it = rest.split_whitespace();
+                if let (Some(_s0), Some(s1), Some(s2), Some(s3)) =
+                    (it.next(), it.next(), it.next(), it.next())
+                {
+                    let made = s1.parse::<usize>().unwrap_or(tokens.len());
+                    let dec_ms = s2.parse::<f64>().unwrap_or(0.0);
                     let tps = (made as f64) / (dec_ms / 1000.0).max(1e-9);
                     return Ok(DecodeResult {
                         tokens,
-                        finish_reason: toks[3].to_string(),
+                        finish_reason: s3.to_string(),
                         decode_ms: dec_ms,
                         tps,
                     });

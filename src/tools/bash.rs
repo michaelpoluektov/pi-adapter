@@ -18,6 +18,7 @@ use crate::tools::truncate::{
 use crate::tools::{SessionToolEnv, ToolExecResult};
 
 const MAX_TIMEOUT_SECS: f64 = 2_147_483.647;
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn tool_definition() -> Value {
     json!({
@@ -194,26 +195,50 @@ pub(crate) async fn run_command_captured(
     let mut stderr = child.stderr.take().unwrap();
 
     let combined = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let capture_overflowed = Arc::new(AtomicBool::new(false));
+    let append_capped = |dst: &mut Vec<u8>, chunk: &[u8], overflow: &AtomicBool| {
+        if dst.len().saturating_add(chunk.len()) > MAX_CAPTURE_BYTES {
+            overflow.store(true, Ordering::Relaxed);
+            if chunk.len() >= MAX_CAPTURE_BYTES {
+                dst.clear();
+                dst.extend_from_slice(&chunk[chunk.len() - MAX_CAPTURE_BYTES..]);
+                return;
+            }
+            let drop_n = dst
+                .len()
+                .saturating_add(chunk.len())
+                .saturating_sub(MAX_CAPTURE_BYTES)
+                .max(MAX_CAPTURE_BYTES / 4)
+                .min(dst.len());
+            dst.drain(..drop_n);
+        }
+        dst.extend_from_slice(chunk);
+    };
+
     let c1 = Arc::clone(&combined);
+    let ov1 = Arc::clone(&capture_overflowed);
     let t_out = tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
             match stdout.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    c1.lock().await.extend_from_slice(&buf[..n]);
+                    let mut guard = c1.lock().await;
+                    append_capped(&mut guard, &buf[..n], &ov1);
                 }
             }
         }
     });
     let c2 = Arc::clone(&combined);
+    let ov2 = Arc::clone(&capture_overflowed);
     let t_err = tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
             match stderr.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    c2.lock().await.extend_from_slice(&buf[..n]);
+                    let mut guard = c2.lock().await;
+                    append_capped(&mut guard, &buf[..n], &ov2);
                 }
             }
         }
@@ -225,40 +250,50 @@ pub(crate) async fn run_command_captured(
     let mut aborted = false;
     let mut exit_status: Option<std::process::ExitStatus> = None;
 
-    loop {
-        if let Some(ab) = abort
-            && ab.load(Ordering::Relaxed)
-        {
-            aborted = true;
-            if let Some(p) = pid {
-                kill_process_group(p);
-            }
-            let _ = child.kill().await;
-            break;
+    let wait_deadline = async {
+        match deadline {
+            Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
+            None => std::future::pending::<()>().await,
         }
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
+    };
+    let wait_abort = async {
+        match abort {
+            Some(ab) => loop {
+                if ab.load(Ordering::Relaxed) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    tokio::select! {
+        res = child.wait() => {
+            if let Ok(st) = res {
+                exit_status = Some(st);
+            }
+        }
+        _ = wait_deadline => {
             timed_out = true;
             if let Some(p) = pid {
                 kill_process_group(p);
             }
             let _ = child.kill().await;
-            break;
         }
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                exit_status = Some(st);
-                break;
+        _ = wait_abort => {
+            aborted = true;
+            if let Some(p) = pid {
+                kill_process_group(p);
             }
-            Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(_) => break,
+            let _ = child.kill().await;
         }
     }
 
     let _ = tokio::time::timeout(Duration::from_millis(500), t_out).await;
     let _ = tokio::time::timeout(Duration::from_millis(500), t_err).await;
-    let raw = combined.lock().await.clone();
+    let mut raw = std::mem::take(&mut *combined.lock().await);
+    let overflowed = capture_overflowed.load(Ordering::Relaxed);
     let raw_text = String::from_utf8_lossy(&raw);
     let trunc = truncate_tail(&raw_text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
 
@@ -268,21 +303,39 @@ pub(crate) async fn run_command_captured(
         trunc.content.clone()
     };
 
-    if trunc.truncated {
-        let full_output = match save_temp_output(&raw) {
-            Ok(p) => format!("Full output: {p}"),
-            Err(e) => format!("Could not save the full output: {e}"),
-        };
-        let start_line = trunc.total_lines.saturating_sub(trunc.output_lines) + 1;
-        let end_line = trunc.total_lines;
-        let notice = if trunc.last_line_partial {
-            let last_line_bytes = raw_text
+    if trunc.truncated || overflowed {
+        let last_line_bytes = if trunc.last_line_partial {
+            raw_text
                 .strip_suffix('\n')
                 .unwrap_or(&raw_text)
                 .rsplit('\n')
                 .next()
                 .map(|l| l.len())
-                .unwrap_or(0);
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        drop(raw_text);
+        let (save_res, returned_raw) = tokio::task::spawn_blocking(move || {
+            let res = save_temp_output(&raw);
+            (res, raw)
+        })
+        .await
+        .unwrap_or_else(|e| (Err(e.to_string()), Vec::new()));
+        raw = returned_raw;
+        let full_output = match save_res {
+            Ok(p) => {
+                if overflowed {
+                    format!("Recent 16MB tail saved to: {p} (earlier output exceeded 16MB capture cap)")
+                } else {
+                    format!("Full output: {p}")
+                }
+            }
+            Err(e) => format!("Could not save the full output: {e}"),
+        };
+        let start_line = trunc.total_lines.saturating_sub(trunc.output_lines) + 1;
+        let end_line = trunc.total_lines;
+        let notice = if trunc.last_line_partial {
             format!(
                 "[Showing last {} of line {start_line} (line is {}). {full_output}]",
                 format_size(trunc.output_bytes),

@@ -10,6 +10,33 @@ const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 
 fn rand_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < n {
+            let ret = unsafe {
+                libc::getrandom(
+                    buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                    n - filled,
+                    0,
+                )
+            };
+            if ret > 0 {
+                filled += ret as usize;
+            } else if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if filled == n {
+            return buf;
+        }
+    }
     if let Ok(mut f) = File::open("/dev/urandom")
         && f.read_exact(&mut buf).is_ok()
     {

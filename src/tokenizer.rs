@@ -129,7 +129,7 @@ impl Qwen4Tokenizer {
         let TokenizerBackend::Hf(slot) = &self.inner.backend else {
             return Ok(None);
         };
-        let mut guard = slot.lock().unwrap();
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hf) = guard.as_ref() {
             return Ok(Some(Arc::clone(hf)));
         }
@@ -150,7 +150,7 @@ impl Qwen4Tokenizer {
     /// Release the resident HF BPE table and return freed heap pages to the OS (used on engine unload).
     pub fn release_resident(&self) {
         if let TokenizerBackend::Hf(slot) = &self.inner.backend {
-            let dropped = slot.lock().unwrap().take();
+            let dropped = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             drop(dropped);
             trim_heap();
         }
@@ -270,6 +270,107 @@ impl Qwen4Tokenizer {
         ))
     }
 
+    /// Encode untrusted data text with `allow_special=false` anti-injection guarantees,
+    /// returning both token IDs and their byte-offset spans `(start, end)` into `text`.
+    pub fn encode_data_with_offsets(&self, text: &str) -> (Vec<u32>, Vec<(usize, usize)>) {
+        if text.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        match &self.inner.backend {
+            TokenizerBackend::MiniByte => {
+                let ids = text.as_bytes().iter().map(|&b| (b as u32) + 1).collect();
+                let offsets = (0..text.len()).map(|i| (i, i + 1)).collect();
+                (ids, offsets)
+            }
+            TokenizerBackend::Hf(_) => {
+                let Some(hf) = self.get_or_load_hf() else {
+                    return (Vec::new(), Vec::new());
+                };
+                let mut ids = Vec::new();
+                let mut offsets = Vec::new();
+                self.encode_data_hf_safe_offsets(&hf, text, 0, &mut ids, &mut offsets);
+                (ids, offsets)
+            }
+        }
+    }
+
+    fn encode_data_hf_safe_offsets(
+        &self,
+        hf: &HfTokenizer,
+        text: &str,
+        base: usize,
+        out_ids: &mut Vec<u32>,
+        out_offsets: &mut Vec<(usize, usize)>,
+    ) {
+        let Some(re) = &self.inner.special_re else {
+            if let Ok(enc) = hf.encode(text, false) {
+                out_ids.extend_from_slice(enc.get_ids());
+                out_offsets.extend(enc.get_offsets().iter().map(|&(s, e)| (base + s, base + e)));
+            }
+            return;
+        };
+
+        // Fast path: SIMD scan finds no special token substring.
+        if re.find(text).is_none() {
+            if let Ok(enc) = hf.encode(text, false) {
+                out_ids.extend_from_slice(enc.get_ids());
+                out_offsets.extend(enc.get_offsets().iter().map(|&(s, e)| (base + s, base + e)));
+            }
+            return;
+        }
+
+        // Safe path: split matched special strings so HF added_tokens matcher never triggers.
+        let mut pos = 0;
+        for m in re.find_iter(text) {
+            if m.start() > pos
+                && let Ok(enc) = hf.encode(&text[pos..m.start()], false)
+            {
+                let seg_base = base + pos;
+                out_ids.extend_from_slice(enc.get_ids());
+                out_offsets.extend(
+                    enc.get_offsets()
+                        .iter()
+                        .map(|&(s, e)| (seg_base + s, seg_base + e)),
+                );
+            }
+            let matched = m.as_str();
+            if let Some(first) = matched.chars().next() {
+                let split_at = first.len_utf8();
+                let m_base = base + m.start();
+                if let Ok(enc) = hf.encode(&matched[..split_at], false) {
+                    out_ids.extend_from_slice(enc.get_ids());
+                    out_offsets.extend(
+                        enc.get_offsets()
+                            .iter()
+                            .map(|&(s, e)| (m_base + s, m_base + e)),
+                    );
+                }
+                let rest = &matched[split_at..];
+                if !rest.is_empty() {
+                    self.encode_data_hf_safe_offsets(
+                        hf,
+                        rest,
+                        m_base + split_at,
+                        out_ids,
+                        out_offsets,
+                    );
+                }
+            }
+            pos = m.end();
+        }
+        if pos < text.len()
+            && let Ok(enc) = hf.encode(&text[pos..], false)
+        {
+            let seg_base = base + pos;
+            out_ids.extend_from_slice(enc.get_ids());
+            out_offsets.extend(
+                enc.get_offsets()
+                    .iter()
+                    .map(|&(s, e)| (seg_base + s, seg_base + e)),
+            );
+        }
+    }
+
     /// Encode untrusted data text with `allow_special=false` anti-injection guarantees.
     /// Never emits any `special=true` control token ID.
     pub fn encode_data(&self, text: &str) -> Vec<u32> {
@@ -378,8 +479,10 @@ fn build_special_regex(special_str_to_id: &HashMap<String, u32>) -> Result<Optio
 }
 
 /// Streams token IDs into valid UTF-8 chunks without splitting multi-byte sequences.
+/// Caches the loaded `Arc<HfTokenizer>` locally to avoid locking the outer mutex per token.
 pub struct IncrementalUtf8Decoder {
     tok: Qwen4Tokenizer,
+    hf_cache: Option<Arc<HfTokenizer>>,
     pending_ids: Vec<u32>,
     emitted_text: String,
     held_tokens: usize,
@@ -387,17 +490,36 @@ pub struct IncrementalUtf8Decoder {
 
 impl IncrementalUtf8Decoder {
     pub fn new(tok: Qwen4Tokenizer) -> Self {
+        let hf_cache = tok.get_or_load_hf();
         Self {
             tok,
+            hf_cache,
             pending_ids: Vec::new(),
             emitted_text: String::new(),
             held_tokens: 0,
         }
     }
 
+    fn decode_pending(&mut self) -> String {
+        if self.pending_ids.is_empty() {
+            return String::new();
+        }
+        if let Some(hf) = &self.hf_cache {
+            return hf.decode(&self.pending_ids, false).unwrap_or_default();
+        }
+        if matches!(self.tok.inner.backend, TokenizerBackend::Hf(_)) {
+            self.hf_cache = self.tok.get_or_load_hf();
+            if let Some(hf) = &self.hf_cache {
+                return hf.decode(&self.pending_ids, false).unwrap_or_default();
+            }
+            return String::new();
+        }
+        self.tok.decode(&self.pending_ids, false)
+    }
+
     pub fn push(&mut self, tid: u32) -> String {
         self.pending_ids.push(tid);
-        let decoded = self.tok.decode(&self.pending_ids, false);
+        let decoded = self.decode_pending();
         if decoded.ends_with('\u{FFFD}') && self.held_tokens < 8 {
             self.held_tokens += 1;
             return String::new();
@@ -426,7 +548,7 @@ impl IncrementalUtf8Decoder {
         if self.pending_ids.is_empty() {
             return String::new();
         }
-        let decoded = self.tok.decode(&self.pending_ids, false);
+        let decoded = self.decode_pending();
         let delta = if let Some(rest) = decoded.strip_prefix(&self.emitted_text) {
             rest.to_string()
         } else {

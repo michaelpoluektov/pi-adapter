@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -8,6 +10,9 @@ use crate::tools::truncate::{
 };
 use crate::tools::{ToolContentBlock, ToolExecResult};
 use crate::util::base64_encode;
+
+pub const MAX_DIRECT_READ_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_IMAGE_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn tool_definition() -> Value {
     json!({
@@ -60,6 +65,173 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn read_large_text_streaming(
+    file: File,
+    orig_path: &str,
+    file_bytes: u64,
+    offset: Option<isize>,
+    limit: Option<isize>,
+) -> ToolExecResult {
+    let start_line: usize = match offset {
+        Some(off) if off > 0 => (off - 1) as usize,
+        _ => 0,
+    };
+    let start_line_display = start_line + 1;
+    let user_limit = match limit {
+        Some(lim) if lim > 0 => Some(lim as usize),
+        Some(_) => Some(0),
+        None => None,
+    };
+    let max_lines = user_limit.unwrap_or(DEFAULT_MAX_LINES).min(DEFAULT_MAX_LINES);
+    let mut reader = BufReader::new(file);
+    let mut skipped = 0usize;
+    let mut eof = false;
+
+    // Skip lines before `start_line` without retaining them in RAM.
+    while skipped < start_line {
+        let mut saw_nl = false;
+        let mut saw_any = false;
+        loop {
+            let Ok(buf) = reader.fill_buf() else {
+                return ToolExecResult::err(format!("Failed to read {orig_path}"));
+            };
+            if buf.is_empty() {
+                eof = true;
+                break;
+            }
+            saw_any = true;
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                saw_nl = true;
+                break;
+            }
+            let len = buf.len();
+            reader.consume(len);
+        }
+        if saw_nl || saw_any {
+            skipped += 1;
+        }
+        if eof {
+            break;
+        }
+    }
+
+    if eof || (start_line > 0 && reader.fill_buf().is_ok_and(|b| b.is_empty())) {
+        return ToolExecResult::err(format!(
+            "Offset {} is beyond end of file ({skipped} lines total)",
+            offset.unwrap_or(1)
+        ));
+    }
+
+    if max_lines == 0 {
+        return ToolExecResult::ok_text(format!(
+            "\n\n[Large file ({}). Use offset={start_line_display} with limit>0 to continue.]",
+            format_size(file_bytes as usize)
+        ));
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut truncated_by = TruncatedBy::None;
+    let mut first_line_exceeds_limit = false;
+    let mut first_line_len = 0usize;
+    let mut has_more = false;
+
+    loop {
+        if out_lines.len() >= max_lines {
+            let Ok(peek) = reader.fill_buf() else {
+                break;
+            };
+            if !peek.is_empty() {
+                has_more = true;
+                if user_limit.is_none() || max_lines >= DEFAULT_MAX_LINES {
+                    truncated_by = TruncatedBy::Lines;
+                }
+            }
+            break;
+        }
+
+        // Read one line bounded to DEFAULT_MAX_BYTES + 1 so giant single lines never OOM.
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut total_line_bytes = 0usize;
+        let mut hit_eof = false;
+        loop {
+            let Ok(buf) = reader.fill_buf() else {
+                return ToolExecResult::err(format!("Failed to read {orig_path}"));
+            };
+            if buf.is_empty() {
+                hit_eof = true;
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                total_line_bytes += pos;
+                let keep = (DEFAULT_MAX_BYTES + 1).saturating_sub(line_buf.len());
+                line_buf.extend_from_slice(&buf[..pos.min(keep)]);
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            total_line_bytes += len;
+            let keep = (DEFAULT_MAX_BYTES + 1).saturating_sub(line_buf.len());
+            line_buf.extend_from_slice(&buf[..len.min(keep)]);
+            reader.consume(len);
+            if total_line_bytes > DEFAULT_MAX_BYTES {
+                // Stop scanning this gigantic single line immediately.
+                has_more = true;
+                break;
+            }
+        }
+
+        if hit_eof && total_line_bytes == 0 {
+            break;
+        }
+
+        if out_lines.is_empty() && total_line_bytes > DEFAULT_MAX_BYTES {
+            first_line_exceeds_limit = true;
+            first_line_len = total_line_bytes;
+            break;
+        }
+
+        let sep = usize::from(!out_lines.is_empty());
+        if output_bytes + sep + total_line_bytes > DEFAULT_MAX_BYTES {
+            has_more = true;
+            truncated_by = TruncatedBy::Bytes;
+            break;
+        }
+
+        output_bytes += sep + line_buf.len();
+        out_lines.push(String::from_utf8_lossy(&line_buf).into_owned());
+        if hit_eof {
+            break;
+        }
+    }
+
+    if first_line_exceeds_limit {
+        return ToolExecResult::ok_text(format!(
+            "[Line {start_line_display} is >{}, exceeds 50.0KB limit. Use bash: sed -n '{start_line_display}p' {orig_path} | head -c 51200]",
+            format_size(first_line_len)
+        ));
+    }
+
+    let content = out_lines.join("\n");
+    if has_more {
+        let end_line_display = start_line_display + out_lines.len().saturating_sub(1);
+        let next_offset = end_line_display + 1;
+        let size_lbl = format_size(file_bytes as usize);
+        let suffix = match truncated_by {
+            TruncatedBy::Bytes => format!(
+                "[Showing lines {start_line_display}-{end_line_display} of large file ({size_lbl}, 50.0KB limit). Use offset={next_offset} to continue.]"
+            ),
+            _ => format!(
+                "[Showing lines {start_line_display}-{end_line_display} of large file ({size_lbl}). Use offset={next_offset} to continue.]"
+            ),
+        };
+        return ToolExecResult::ok_text(format!("{content}\n\n{suffix}"));
+    }
+
+    ToolExecResult::ok_text(content)
+}
+
 pub fn execute(args: &Value, cwd: &Path) -> ToolExecResult {
     let Some(orig_path) = args.get("path").and_then(|v| v.as_str()) else {
         return ToolExecResult::err("Validation failed for tool \"read\":\n  - path: must be string");
@@ -74,6 +246,59 @@ pub fn execute(args: &Value, cwd: &Path) -> ToolExecResult {
         .map(|n| n.floor() as isize);
 
     let resolved = resolve_to_cwd(orig_path, cwd);
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) => m,
+        Err(e) => {
+            return ToolExecResult::err(format!("{e}: {}", resolved.display()));
+        }
+    };
+    let file_len = meta.len();
+
+    if file_len > MAX_DIRECT_READ_BYTES {
+        let mut f = match File::open(&resolved) {
+            Ok(f) => f,
+            Err(e) => return ToolExecResult::err(format!("{e}: {}", resolved.display())),
+        };
+        let mut head = [0u8; 4100];
+        let mut n = 0usize;
+        while n < head.len() {
+            match f.read(&mut head[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) => return ToolExecResult::err(format!("{e}: {}", resolved.display())),
+            }
+        }
+        if let Some(mime) = detect_image_mime(&head[..n]) {
+            if file_len > MAX_IMAGE_READ_BYTES {
+                return ToolExecResult::err(format!(
+                    "Image file {} ({}) exceeds 32.0MB read limit",
+                    resolved.display(),
+                    format_size(file_len as usize)
+                ));
+            }
+            let raw = match std::fs::read(&resolved) {
+                Ok(b) => b,
+                Err(e) => return ToolExecResult::err(format!("{e}: {}", resolved.display())),
+            };
+            let b64 = base64_encode(&raw);
+            return ToolExecResult {
+                blocks: vec![
+                    ToolContentBlock::Text(format!("Read image file [{mime}]")),
+                    ToolContentBlock::Image {
+                        data_base64: b64,
+                        mime_type: mime.to_string(),
+                    },
+                ],
+                is_error: false,
+            };
+        }
+        let f_stream = match File::open(&resolved) {
+            Ok(f) => f,
+            Err(e) => return ToolExecResult::err(format!("{e}: {}", resolved.display())),
+        };
+        return read_large_text_streaming(f_stream, orig_path, file_len, offset, limit);
+    }
+
     let raw = match std::fs::read(&resolved) {
         Ok(b) => b,
         Err(e) => {
@@ -161,4 +386,65 @@ pub fn execute(args: &Value, cwd: &Path) -> ToolExecResult {
     };
 
     ToolExecResult::ok_text(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_text_streaming_handles_offset_limit_and_oversized_single_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let multi = dir.path().join("multi.txt");
+        std::fs::write(&multi, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let sz = std::fs::metadata(&multi).unwrap().len();
+
+        let res = read_large_text_streaming(
+            File::open(&multi).unwrap(),
+            "multi.txt",
+            sz,
+            Some(2),
+            Some(2),
+        );
+        assert!(!res.is_error);
+        let txt = res.as_text();
+        assert!(txt.starts_with("l2\nl3"), "got: {txt}");
+        assert!(txt.contains("Use offset=4 to continue."), "got: {txt}");
+
+        let last = read_large_text_streaming(
+            File::open(&multi).unwrap(),
+            "multi.txt",
+            sz,
+            Some(5),
+            Some(2),
+        );
+        assert!(!last.is_error && last.as_text() == "l5");
+
+        let exact_eof = read_large_text_streaming(
+            File::open(&multi).unwrap(),
+            "multi.txt",
+            sz,
+            Some(6),
+            Some(2),
+        );
+        assert!(exact_eof.is_error, "exact EOF offset=6 should error, got: {}", exact_eof.as_text());
+        assert!(exact_eof.as_text().contains("5 lines total"), "got: {}", exact_eof.as_text());
+
+        let oob = read_large_text_streaming(
+            File::open(&multi).unwrap(),
+            "multi.txt",
+            sz,
+            Some(99),
+            Some(2),
+        );
+        assert!(oob.is_error);
+
+        // Single line exceeding DEFAULT_MAX_BYTES stops bounded without OOM.
+        let giant = dir.path().join("giant.txt");
+        std::fs::write(&giant, "x".repeat(DEFAULT_MAX_BYTES + 128)).unwrap();
+        let gsz = std::fs::metadata(&giant).unwrap().len();
+        let gres = read_large_text_streaming(File::open(&giant).unwrap(), "giant.txt", gsz, None, None);
+        assert!(!gres.is_error);
+        assert!(gres.as_text().contains("exceeds 50.0KB limit"), "got: {}", gres.as_text());
+    }
 }

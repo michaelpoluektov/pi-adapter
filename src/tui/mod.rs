@@ -3,11 +3,12 @@ pub mod session;
 pub mod session_store;
 pub mod ui;
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Write as _};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -34,19 +35,19 @@ use crate::config::{ChatArgs, ResumeArgs, default_sessions_dir};
 use crate::manager::{EngineStatusPayload, LoadProgressSnapshot};
 use crate::prompt::{SystemPromptOptions, build_system_prompt};
 use crate::tools::bash::run_user_bang_command;
-use crate::tools::gate::{ApprovalPrompt, execute_tool_with_gate};
+use crate::tools::gate::{ApprovalPrompt, execute_tool_with_gate, is_read_only_tool};
 use crate::tools::{
     SessionToolEnv, is_known_tool, prepare_tool_arguments, tool_definitions_for,
 };
 use crate::tui::session::{NoticeLevel, SessionEntry, SessionState, clamp_thinking_level};
 use crate::tui::session_store::{
     SavedSession, count_turns, format_relative_age, format_timestamp_short,
-    has_persistable_entries, list_sessions, load_session, now_unix_secs, save_session,
+    has_persistable_entries, list_sessions, load_session, now_unix_secs, save_session_opts,
     short_session_id,
 };
 use crate::tui::ui::{
-    ActiveModal, StreamingView, TranscriptScrollState, UiRenderOutcome, UiViewState, layout_input,
-    move_cursor_row, render_ui,
+    ActiveModal, StreamingView, TranscriptRenderCache, TranscriptScrollState, UiRenderOutcome,
+    UiViewState, layout_input, move_cursor_row, render_ui_cached,
 };
 
 pub const HELP_TEXT: &str = "\
@@ -74,6 +75,14 @@ Slash commands:
   !<cmd>                   Run shell command (output included in context)
   !!<cmd>                  Run shell command (output excluded from context)";
 
+struct FinishedToolResult {
+    call_id: String,
+    tool_name: String,
+    output_value: Value,
+    display_text: String,
+    is_error: bool,
+}
+
 enum AppEvent {
     Progress(ProgressUpdateEvent),
     LeaseFinished {
@@ -82,16 +91,14 @@ enum AppEvent {
     },
     HeartbeatStatus(bool),
     UnloadFinished(Result<bool, String>),
+    HeadProbeDone {
+        rid: String,
+        resumable: bool,
+    },
     TurnStream(ResponseStreamEvent),
     TurnStreamFailed(LeaseError),
     TurnStreamEnded,
-    ToolFinished {
-        call_id: String,
-        tool_name: String,
-        output_value: Value,
-        display_text: String,
-        is_error: bool,
-    },
+    ToolBatchFinished(Vec<FinishedToolResult>),
     ApprovalRequested {
         prompt: ApprovalPrompt,
         reply: oneshot::Sender<bool>,
@@ -111,6 +118,18 @@ enum AppEvent {
         saved: Box<SavedSession>,
         cached: bool,
     },
+    ResumeLoadError(String),
+}
+
+fn is_throttlable_app_event(ev: &AppEvent) -> bool {
+    matches!(
+        ev,
+        AppEvent::TurnStream(
+            ResponseStreamEvent::TextDelta(_)
+                | ResponseStreamEvent::ReasoningDelta(_)
+                | ResponseStreamEvent::Metrics(_)
+        ) | AppEvent::Progress(_)
+    )
 }
 
 fn parse_selected_tools(spec: &str) -> Vec<String> {
@@ -125,15 +144,30 @@ fn lease_enabled() -> bool {
     std::env::var("QWEN4_LEASE_ENABLED").as_deref() != Ok("0")
 }
 
-fn validate_tool_call(tc: &ClientToolCall, hit_length: bool) -> Result<Value, String> {
-    if hit_length {
+fn validate_tool_call(
+    tc: &ClientToolCall,
+    stop_reason: &str,
+    selected_tools: &[String],
+) -> Result<Value, String> {
+    if stop_reason != "completed" {
         return Err(format!(
-            "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+            "Tool call \"{}\" was not executed: the response did not complete cleanly (reason: {stop_reason}), so its arguments may be truncated. Re-issue the tool call with complete arguments.",
             tc.name
         ));
     }
     if !is_known_tool(&tc.name) {
         return Err(format!("Tool {} not found", tc.name));
+    }
+    if !selected_tools.iter().any(|t| t == &tc.name) {
+        let active = if selected_tools.is_empty() {
+            "(none)".to_string()
+        } else {
+            selected_tools.join(", ")
+        };
+        return Err(format!(
+            "Tool \"{}\" is disabled for this session (active tools: {active}).",
+            tc.name
+        ));
     }
     let raw_args: Value = serde_json::from_str(&tc.arguments)
         .map_err(|e| format!("Invalid arguments for tool \"{}\": {e}", tc.name))?;
@@ -144,9 +178,99 @@ fn tool_error_entry(call_id: String, tool_name: String, msg: String) -> SessionE
     SessionEntry::tool_error(call_id, tool_name, msg)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_read_only_batch(
+    calls: &[ClientToolCall],
+    stop_reason: &str,
+    selected_tools: &[String],
+    cwd: &Path,
+    env: &SessionToolEnv,
+    allow_unconfirmed_writes: bool,
+    interactive: bool,
+    abort: Option<Arc<AtomicBool>>,
+) -> Vec<FinishedToolResult> {
+    enum BatchSlot {
+        Invalid(FinishedToolResult),
+        Pending {
+            call_id: String,
+            tool_name: String,
+            handle: tokio::task::JoinHandle<crate::tools::ToolExecResult>,
+        },
+    }
+
+    let mut slots = Vec::with_capacity(calls.len());
+    for tc in calls {
+        match validate_tool_call(tc, stop_reason, selected_tools) {
+            Err(msg) => slots.push(BatchSlot::Invalid(FinishedToolResult {
+                call_id: tc.call_id.clone(),
+                tool_name: tc.name.clone(),
+                output_value: Value::String(msg.clone()),
+                display_text: msg,
+                is_error: true,
+            })),
+            Ok(parsed_args) => {
+                let name = tc.name.clone();
+                let cwd_owned = cwd.to_path_buf();
+                let env_owned = env.clone();
+                let ab = abort.clone();
+                let handle = tokio::spawn(async move {
+                    execute_tool_with_gate(
+                        &name,
+                        &parsed_args,
+                        &cwd_owned,
+                        &env_owned,
+                        allow_unconfirmed_writes,
+                        interactive,
+                        ab.as_ref(),
+                        |_| async { false },
+                    )
+                    .await
+                });
+                slots.push(BatchSlot::Pending {
+                    call_id: tc.call_id.clone(),
+                    tool_name: tc.name.clone(),
+                    handle,
+                });
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            BatchSlot::Invalid(err) => out.push(err),
+            BatchSlot::Pending {
+                call_id,
+                tool_name,
+                handle,
+            } => match handle.await {
+                Ok(res) => out.push(FinishedToolResult {
+                    call_id,
+                    tool_name,
+                    output_value: res.to_responses_output_value(),
+                    display_text: res.as_text(),
+                    is_error: res.is_error,
+                }),
+                Err(e) => {
+                    let msg = format!("Tool \"{tool_name}\" task failed: {e}");
+                    out.push(FinishedToolResult {
+                        call_id,
+                        tool_name,
+                        output_value: Value::String(msg.clone()),
+                        display_text: msg,
+                        is_error: true,
+                    });
+                }
+            },
+        }
+    }
+    out
+}
+
 /// Headless one-shot print mode (`chardx -p "..."`).
-/// Acquires lease, runs the agentic tool loop (fail-closed write gate unless overridden),
-/// prints final assistant response text to stdout, and releases lease cleanly.
+/// Acquires lease (with background heartbeat), runs the agentic tool loop (parallelizing
+/// contiguous read-only tool batches while serializing mutating tools), prints final assistant
+/// response text to stdout, cleans up ephemeral daemon state, and releases lease cleanly.
 pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
     let selected_tools = parse_selected_tools(&args.tools);
@@ -173,6 +297,26 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
         lease_held = true;
     }
 
+    let hb_handle = if lease_held {
+        let c = client.clone();
+        let cid = client_id.clone();
+        let ttl = args.lease_ttl_s;
+        let hb_ms = args.heartbeat_ms.max(2000);
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(hb_ms));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let _ = c
+                    .acquire_lease(&cid, ttl, false, false, Duration::from_secs(3))
+                    .await;
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut session = SessionState::new(
         args.model.clone(),
         args.context_window,
@@ -184,6 +328,7 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
     session.entries.push(SessionEntry::User { text: prompt_text });
 
     let mut last_assistant_text = String::new();
+    let mut ephemeral_rids: Vec<String> = Vec::new();
     let result: Result<(), String> = async {
         for _step in 0..64 {
             let resumable_prev = match session.latest_response_id() {
@@ -234,19 +379,27 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
                 return Err(e.to_string());
             }
 
+            if let Some(ref id) = resp_id
+                && !ephemeral_rids.iter().any(|existing| existing == id)
+            {
+                ephemeral_rids.push(id.clone());
+            }
+
             if !text.is_empty() {
                 last_assistant_text = text.clone();
             }
-            let hit_length = stop_reason == "max_output_tokens";
             session.entries.push(SessionEntry::Assistant {
                 response_id: resp_id,
                 reasoning,
                 text,
                 tool_calls: tool_calls.clone(),
-                stop_reason,
+                stop_reason: stop_reason.clone(),
             });
 
-            if tool_calls.is_empty() {
+            if stop_reason == "oom_kv_pages" {
+                return Err("Context ran out of KV cache pages (oom_kv_pages).".to_string());
+            }
+            if stop_reason == "cancelled" || tool_calls.is_empty() {
                 break;
             }
 
@@ -257,40 +410,76 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
                 reasoning_level: session.thinking_level.clone(),
             };
 
-            for tc in tool_calls {
-                let parsed_args = match validate_tool_call(&tc, hit_length) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        session
-                            .entries
-                            .push(tool_error_entry(tc.call_id, tc.name, msg));
-                        continue;
+            let mut idx = 0usize;
+            while idx < tool_calls.len() {
+                if is_read_only_tool(&tool_calls[idx].name) {
+                    let start = idx;
+                    while idx < tool_calls.len() && is_read_only_tool(&tool_calls[idx].name) {
+                        idx += 1;
                     }
-                };
-                let res = execute_tool_with_gate(
-                    &tc.name,
-                    &parsed_args,
-                    &cwd,
-                    &env,
-                    args.allow_unconfirmed_writes,
-                    false,
-                    None,
-                    |_| async { false },
-                )
-                .await;
-                session.entries.push(SessionEntry::ToolResult {
-                    call_id: tc.call_id,
-                    tool_name: tc.name,
-                    output_value: res.to_responses_output_value(),
-                    display_text: res.as_text(),
-                    is_error: res.is_error,
-                });
+                    let results = execute_read_only_batch(
+                        &tool_calls[start..idx],
+                        &stop_reason,
+                        &selected_tools,
+                        &cwd,
+                        &env,
+                        args.allow_unconfirmed_writes,
+                        false,
+                        None,
+                    )
+                    .await;
+                    for r in results {
+                        session.entries.push(SessionEntry::ToolResult {
+                            call_id: r.call_id,
+                            tool_name: r.tool_name,
+                            output_value: r.output_value,
+                            display_text: r.display_text,
+                            is_error: r.is_error,
+                        });
+                    }
+                } else {
+                    let tc = &tool_calls[idx];
+                    idx += 1;
+                    let parsed_args = match validate_tool_call(tc, &stop_reason, &selected_tools) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            session
+                                .entries
+                                .push(tool_error_entry(tc.call_id.clone(), tc.name.clone(), msg));
+                            continue;
+                        }
+                    };
+                    let res = execute_tool_with_gate(
+                        &tc.name,
+                        &parsed_args,
+                        &cwd,
+                        &env,
+                        args.allow_unconfirmed_writes,
+                        false,
+                        None,
+                        |_| async { false },
+                    )
+                    .await;
+                    session.entries.push(SessionEntry::ToolResult {
+                        call_id: tc.call_id.clone(),
+                        tool_name: tc.name.clone(),
+                        output_value: res.to_responses_output_value(),
+                        display_text: res.as_text(),
+                        is_error: res.is_error,
+                    });
+                }
             }
         }
         Ok(())
     }
     .await;
 
+    if let Some(hb) = hb_handle {
+        hb.abort();
+    }
+    for rid in ephemeral_rids.into_iter().rev() {
+        let _ = client.delete_response(&rid).await;
+    }
     if lease_held {
         client.release_lease(&client_id).await;
     }
@@ -326,9 +515,17 @@ struct TuiRuntime {
     cur_tool_calls: Vec<ClientToolCall>,
     cur_stop_reason: String,
     active_abort: Option<Arc<AtomicBool>>,
-    pending_tools_queue: Vec<ClientToolCall>,
+    pending_tools_queue: VecDeque<ClientToolCall>,
+    pending_tools_stop_reason: String,
     tool_running: bool,
     pending_approval_reply: Option<oneshot::Sender<bool>>,
+
+    session_dirty: bool,
+    unsynced_writes: bool,
+    save_gen: Arc<AtomicU64>,
+    saved_gen: Arc<AtomicU64>,
+    save_lock: Arc<Mutex<()>>,
+    render_cache: TranscriptRenderCache,
 
     show_thinking: bool,
     scroll: TranscriptScrollState,
@@ -423,9 +620,16 @@ impl TuiRuntime {
             cur_tool_calls: Vec::new(),
             cur_stop_reason: "completed".to_string(),
             active_abort: None,
-            pending_tools_queue: Vec::new(),
+            pending_tools_queue: VecDeque::new(),
+            pending_tools_stop_reason: "completed".to_string(),
             tool_running: false,
             pending_approval_reply: None,
+            session_dirty: false,
+            unsynced_writes: false,
+            save_gen: Arc::new(AtomicU64::new(0)),
+            saved_gen: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(Mutex::new(())),
+            render_cache: TranscriptRenderCache::default(),
             show_thinking: true,
             scroll: TranscriptScrollState::default(),
             input: String::new(),
@@ -438,12 +642,69 @@ impl TuiRuntime {
         }
     }
 
-    fn persist_session(&self) {
+    fn persist_session_async(&mut self) {
+        if !self.session_dirty || !has_persistable_entries(&self.session.entries) {
+            return;
+        }
         let saved = self
             .session
             .to_saved(&self.cwd, &self.selected_tools, self.created_at);
-        if let Err(e) = save_session(&self.sessions_dir, &saved) {
-            log::warn!("Failed to persist session {}: {e}", saved.session_id);
+        self.session_dirty = false;
+        self.unsynced_writes = true;
+        let generation = self.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match save_session_opts(&self.sessions_dir, &saved, false) {
+                Ok(_) => {
+                    self.saved_gen.store(generation, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    log::warn!("Failed to persist session {}: {e}", saved.session_id);
+                }
+            }
+            return;
+        }
+        let sessions_dir = self.sessions_dir.clone();
+        let save_gen = Arc::clone(&self.save_gen);
+        let saved_gen = Arc::clone(&self.saved_gen);
+        let save_lock = Arc::clone(&self.save_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if generation < save_gen.load(Ordering::SeqCst) {
+                return;
+            }
+            match save_session_opts(&sessions_dir, &saved, false) {
+                Ok(_) => {
+                    saved_gen.store(generation, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    log::warn!("Failed to persist session {}: {e}", saved.session_id);
+                }
+            }
+        });
+    }
+
+    fn persist_session_sync(&mut self, fsync: bool) {
+        let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_async =
+            self.saved_gen.load(Ordering::SeqCst) < self.save_gen.load(Ordering::SeqCst);
+        let needs_write = self.session_dirty || pending_async || (fsync && self.unsynced_writes);
+        if !needs_write || !has_persistable_entries(&self.session.entries) {
+            return;
+        }
+        let saved = self
+            .session
+            .to_saved(&self.cwd, &self.selected_tools, self.created_at);
+        let generation = self.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        match save_session_opts(&self.sessions_dir, &saved, fsync) {
+            Ok(_) => {
+                self.session_dirty = false;
+                self.saved_gen.store(generation, Ordering::SeqCst);
+                self.unsynced_writes = !fsync;
+            }
+            Err(e) => {
+                log::warn!("Failed to persist session {}: {e}", saved.session_id);
+            }
         }
     }
 
@@ -511,6 +772,33 @@ impl TuiRuntime {
         });
     }
 
+    fn spawn_turn_stream(&self, payload: Value, abort: Arc<AtomicBool>) {
+        let c = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (stx, mut srx) = mpsc::unbounded_channel();
+            let c2 = c.clone();
+            let ab2 = Arc::clone(&abort);
+            let stream_task =
+                tokio::spawn(async move { c2.stream_response(&payload, stx, ab2).await });
+
+            while let Some(ev) = srx.recv().await {
+                if tx.send(AppEvent::TurnStream(ev)).is_err() {
+                    return;
+                }
+            }
+
+            match stream_task.await {
+                Ok(Err(err)) => {
+                    let _ = tx.send(AppEvent::TurnStreamFailed(err));
+                }
+                _ => {
+                    let _ = tx.send(AppEvent::TurnStreamEnded);
+                }
+            }
+        });
+    }
+
     fn start_model_turn(&mut self) {
         if self.streaming.active || self.tool_running {
             return;
@@ -534,116 +822,180 @@ impl TuiRuntime {
         let abort = Arc::new(AtomicBool::new(false));
         self.active_abort = Some(Arc::clone(&abort));
 
-        let c = self.client.clone();
-        let tx = self.tx.clone();
-        let latest_rid = self.session.latest_response_id().map(str::to_string);
-        let full_session_req = self.session.build_request_payload(None);
-        let delta_session_req = latest_rid
-            .as_deref()
-            .map(|rid| self.session.build_request_payload(Some(rid)));
-
-        tokio::spawn(async move {
-            let payload = match (latest_rid, delta_session_req) {
-                (Some(rid), Some(delta_req)) if c.head_response_resumable(&rid).await => delta_req,
-                _ => full_session_req,
-            };
-
-            let (stx, mut srx) = mpsc::unbounded_channel();
-            let c2 = c.clone();
-            let ab2 = Arc::clone(&abort);
-            let stream_task = tokio::spawn(async move { c2.stream_response(&payload, stx, ab2).await });
-
-            while let Some(ev) = srx.recv().await {
-                if tx.send(AppEvent::TurnStream(ev)).is_err() {
-                    return;
-                }
-            }
-
-            match stream_task.await {
-                Ok(Err(err)) => {
-                    let _ = tx.send(AppEvent::TurnStreamFailed(err));
-                }
-                _ => {
-                    let _ = tx.send(AppEvent::TurnStreamEnded);
-                }
-            }
-        });
+        if let Some(rid) = self.session.latest_response_id().map(str::to_string) {
+            let c = self.client.clone();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let resumable = if abort.load(Ordering::Relaxed) {
+                    false
+                } else {
+                    c.head_response_resumable(&rid).await
+                };
+                let _ = tx.send(AppEvent::HeadProbeDone { rid, resumable });
+            });
+        } else {
+            let payload = self.session.build_request_payload(None);
+            self.spawn_turn_stream(payload, abort);
+        }
     }
 
     fn kick_next_tool(&mut self) {
         if self.tool_running {
             return;
         }
-        let Some(tc) = self.pending_tools_queue.first().cloned() else {
-            // All queued tool calls done -> send tool results back to model!
-            self.start_model_turn();
-            return;
-        };
-        self.pending_tools_queue.remove(0);
+        while let Some(tc) = self.pending_tools_queue.pop_front() {
+            if is_read_only_tool(&tc.name) {
+                let mut batch = vec![tc];
+                while self
+                    .pending_tools_queue
+                    .front()
+                    .is_some_and(|next| is_read_only_tool(&next.name))
+                {
+                    if let Some(next) = self.pending_tools_queue.pop_front() {
+                        batch.push(next);
+                    }
+                }
 
-        let parsed_args = match validate_tool_call(&tc, self.cur_stop_reason == "max_output_tokens")
-        {
-            Ok(v) => v,
-            Err(msg) => {
-                self.session
-                    .entries
-                    .push(tool_error_entry(tc.call_id, tc.name, msg));
-                self.kick_next_tool();
+                let mut ready_count = 0usize;
+                let mut invalid_only: Vec<SessionEntry> = Vec::new();
+                for call in &batch {
+                    match validate_tool_call(
+                        call,
+                        &self.pending_tools_stop_reason,
+                        &self.selected_tools,
+                    ) {
+                        Ok(_) => ready_count += 1,
+                        Err(msg) => {
+                            invalid_only.push(tool_error_entry(
+                                call.call_id.clone(),
+                                call.name.clone(),
+                                msg,
+                            ));
+                        }
+                    }
+                }
+                if ready_count == 0 {
+                    self.session.entries.extend(invalid_only);
+                    self.session_dirty = true;
+                    continue;
+                }
+
+                let first_name = batch[0].name.clone();
+                let label = if ready_count > 1 {
+                    format!("{first_name} (x{ready_count})")
+                } else {
+                    first_name
+                };
+                self.tool_running = true;
+                self.streaming = StreamingView {
+                    active: true,
+                    reasoning: String::new(),
+                    text: String::new(),
+                    active_tool: Some(label),
+                };
+
+                let stop_reason = self.pending_tools_stop_reason.clone();
+                let selected_tools = self.selected_tools.clone();
+                let cwd = self.cwd.clone();
+                let allow_unconfirmed = self.args.allow_unconfirmed_writes;
+                let tx = self.tx.clone();
+                let abort = Arc::new(AtomicBool::new(false));
+                self.active_abort = Some(Arc::clone(&abort));
+                let env = SessionToolEnv {
+                    session_id: self.session.session_id.clone(),
+                    provider: "qwen4".to_string(),
+                    model: self.session.model_id.clone(),
+                    reasoning_level: self.session.thinking_level.clone(),
+                };
+
+                tokio::spawn(async move {
+                    let results = execute_read_only_batch(
+                        &batch,
+                        &stop_reason,
+                        &selected_tools,
+                        &cwd,
+                        &env,
+                        allow_unconfirmed,
+                        true,
+                        Some(abort),
+                    )
+                    .await;
+                    let _ = tx.send(AppEvent::ToolBatchFinished(results));
+                });
                 return;
             }
-        };
 
-        self.tool_running = true;
-        self.streaming = StreamingView {
-            active: true,
-            reasoning: String::new(),
-            text: String::new(),
-            active_tool: Some(tc.name.clone()),
-        };
+            let parsed_args = match validate_tool_call(
+                &tc,
+                &self.pending_tools_stop_reason,
+                &self.selected_tools,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.session
+                        .entries
+                        .push(tool_error_entry(tc.call_id, tc.name, msg));
+                    self.session_dirty = true;
+                    continue;
+                }
+            };
 
-        let cwd = self.cwd.clone();
-        let allow_unconfirmed = self.args.allow_unconfirmed_writes;
-        let tx = self.tx.clone();
-        let abort = Arc::new(AtomicBool::new(false));
-        self.active_abort = Some(Arc::clone(&abort));
-        let env = SessionToolEnv {
-            session_id: self.session.session_id.clone(),
-            provider: "qwen4".to_string(),
-            model: self.session.model_id.clone(),
-            reasoning_level: self.session.thinking_level.clone(),
-        };
+            self.tool_running = true;
+            self.streaming = StreamingView {
+                active: true,
+                reasoning: String::new(),
+                text: String::new(),
+                active_tool: Some(tc.name.clone()),
+            };
 
-        tokio::spawn(async move {
-            let tx_approve = tx.clone();
-            let res = execute_tool_with_gate(
-                &tc.name,
-                &parsed_args,
-                &cwd,
-                &env,
-                allow_unconfirmed,
-                true,
-                Some(&abort),
-                move |prompt| async move {
-                    let (rtx, rrx) = oneshot::channel();
-                    if tx_approve
-                        .send(AppEvent::ApprovalRequested { prompt, reply: rtx })
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    rrx.await.unwrap_or(false)
-                },
-            )
-            .await;
+            let cwd = self.cwd.clone();
+            let allow_unconfirmed = self.args.allow_unconfirmed_writes;
+            let tx = self.tx.clone();
+            let abort = Arc::new(AtomicBool::new(false));
+            self.active_abort = Some(Arc::clone(&abort));
+            let env = SessionToolEnv {
+                session_id: self.session.session_id.clone(),
+                provider: "qwen4".to_string(),
+                model: self.session.model_id.clone(),
+                reasoning_level: self.session.thinking_level.clone(),
+            };
 
-            let _ = tx.send(AppEvent::ToolFinished {
-                call_id: tc.call_id,
-                tool_name: tc.name,
-                output_value: res.to_responses_output_value(),
-                display_text: res.as_text(),
-                is_error: res.is_error,
+            tokio::spawn(async move {
+                let tx_approve = tx.clone();
+                let res = execute_tool_with_gate(
+                    &tc.name,
+                    &parsed_args,
+                    &cwd,
+                    &env,
+                    allow_unconfirmed,
+                    true,
+                    Some(&abort),
+                    move |prompt| async move {
+                        let (rtx, rrx) = oneshot::channel();
+                        if tx_approve
+                            .send(AppEvent::ApprovalRequested { prompt, reply: rtx })
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        rrx.await.unwrap_or(false)
+                    },
+                )
+                .await;
+
+                let _ = tx.send(AppEvent::ToolBatchFinished(vec![FinishedToolResult {
+                    call_id: tc.call_id,
+                    tool_name: tc.name,
+                    output_value: res.to_responses_output_value(),
+                    display_text: res.as_text(),
+                    is_error: res.is_error,
+                }]));
             });
-        });
+            return;
+        }
+
+        // All queued tool calls done -> send all tool results back to model in ONE prefill!
+        self.start_model_turn();
     }
 
     fn handle_submit(&mut self) {
@@ -681,6 +1033,7 @@ impl TuiRuntime {
         }
 
         self.session.entries.push(SessionEntry::User { text });
+        self.session_dirty = true;
         self.scroll.pin_to_bottom();
         self.start_model_turn();
     }
@@ -741,8 +1094,11 @@ impl TuiRuntime {
                 });
             }
             "new" => {
-                self.persist_session();
+                self.persist_session_sync(false);
                 self.session.reset();
+                self.session_dirty = false;
+                self.unsynced_writes = false;
+                self.render_cache.clear();
                 self.created_at = now_unix_secs();
                 self.metrics.used_tokens = 0;
                 self.metrics.cached_tokens = 0;
@@ -766,6 +1122,9 @@ impl TuiRuntime {
                         "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
                     ) {
                         self.session.thinking_level = clamp_thinking_level(&low).to_string();
+                        if has_persistable_entries(&self.session.entries) {
+                            self.session_dirty = true;
+                        }
                         self.notice(
                             NoticeLevel::Info,
                             format!("Thinking level: {}", self.session.thinking_level),
@@ -868,16 +1227,25 @@ impl TuiRuntime {
             if tokio::runtime::Handle::try_current().is_err() {
                 let sessions = list_sessions(&sessions_dir, Some(&cwd));
                 let ids = sessions.iter().take(15).map(|s| s.session_id.clone()).collect();
-                let text = format_resume_notice(&sessions[..sessions.len().min(15)], &vec![false; sessions.len().min(15)], &cwd);
+                let text = format_resume_notice(
+                    &sessions[..sessions.len().min(15)],
+                    &vec![false; sessions.len().min(15)],
+                    &cwd,
+                );
                 self.last_resume_list = ids;
                 self.notice(NoticeLevel::Info, text);
                 return;
             }
             tokio::spawn(async move {
-                let sessions: Vec<SavedSession> = list_sessions(&sessions_dir, Some(&cwd))
-                    .into_iter()
-                    .take(15)
-                    .collect();
+                let cwd_for_fs = cwd.clone();
+                let sessions: Vec<SavedSession> = tokio::task::spawn_blocking(move || {
+                    list_sessions(&sessions_dir, Some(&cwd_for_fs))
+                        .into_iter()
+                        .take(15)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
                 let cached_flags = probe_sessions_cached(&client, &sessions).await;
                 let ids = sessions.iter().map(|s| s.session_id.clone()).collect();
                 let text = format_resume_notice(&sessions, &cached_flags, &cwd);
@@ -886,57 +1254,93 @@ impl TuiRuntime {
             return;
         }
 
-        let target_id = if let Ok(num) = arg.parse::<usize>()
-            && num >= 1
-        {
-            if let Some(id) = self.last_resume_list.get(num - 1) {
-                id.clone()
-            } else {
-                let sessions = list_sessions(&self.sessions_dir, Some(&self.cwd));
-                match sessions.get(num - 1) {
-                    Some(s) => s.session_id.clone(),
-                    None => {
-                        self.notice(
-                            NoticeLevel::Error,
-                            format!(
-                                "Session #{num} not found ({} saved sessions for this directory).",
-                                sessions.len()
-                            ),
-                        );
-                        return;
+        if tokio::runtime::Handle::try_current().is_err() {
+            let target_id = if let Ok(num) = arg.parse::<usize>()
+                && num >= 1
+            {
+                if let Some(id) = self.last_resume_list.get(num - 1) {
+                    id.clone()
+                } else {
+                    let sessions = list_sessions(&self.sessions_dir, Some(&self.cwd));
+                    match sessions.get(num - 1) {
+                        Some(s) => s.session_id.clone(),
+                        None => {
+                            self.notice(
+                                NoticeLevel::Error,
+                                format!(
+                                    "Session #{num} not found ({} saved sessions for this directory).",
+                                    sessions.len()
+                                ),
+                            );
+                            return;
+                        }
                     }
                 }
-            }
-        } else {
-            arg.to_string()
-        };
+            } else {
+                arg.to_string()
+            };
 
-        let saved = match load_session(&self.sessions_dir, &target_id) {
-            Ok(s) => s,
-            Err(e) => {
-                self.notice(NoticeLevel::Error, e);
-                return;
-            }
-        };
-
-        if tokio::runtime::Handle::try_current().is_err() {
+            let saved = match load_session(&self.sessions_dir, &target_id) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.notice(NoticeLevel::Error, e);
+                    return;
+                }
+            };
             self.apply_resumed_session(saved, false);
             return;
         }
 
+        let sessions_dir = self.sessions_dir.clone();
+        let cwd = self.cwd.clone();
+        let arg_owned = arg.to_string();
+        let cached_list = self.last_resume_list.clone();
         let client = self.client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let cached = probe_session_cached(&client, &saved).await;
-            let _ = tx.send(AppEvent::ResumeLoaded {
-                saved: Box::new(saved),
-                cached,
-            });
+            let load_res = tokio::task::spawn_blocking(move || {
+                let target_id = if let Ok(num) = arg_owned.parse::<usize>()
+                    && num >= 1
+                {
+                    if let Some(id) = cached_list.get(num - 1) {
+                        id.clone()
+                    } else {
+                        let sessions = list_sessions(&sessions_dir, Some(&cwd));
+                        match sessions.get(num - 1) {
+                            Some(s) => s.session_id.clone(),
+                            None => {
+                                return Err(format!(
+                                    "Session #{num} not found ({} saved sessions for this directory).",
+                                    sessions.len()
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    arg_owned
+                };
+                load_session(&sessions_dir, &target_id)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Failed to load session: {e}")));
+
+            match load_res {
+                Ok(saved) => {
+                    let cached = probe_session_cached(&client, &saved).await;
+                    let _ = tx.send(AppEvent::ResumeLoaded {
+                        saved: Box::new(saved),
+                        cached,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ResumeLoadError(e));
+                }
+            }
         });
     }
 
     fn apply_resumed_session(&mut self, saved: SavedSession, cached: bool) {
-        self.persist_session();
+        self.persist_session_sync(false);
         let short_id = short_session_id(&saved.session_id).to_string();
         let created = if saved.created_at > 0 {
             saved.created_at
@@ -955,6 +1359,9 @@ impl TuiRuntime {
             system_prompt,
             tools,
         );
+        self.session_dirty = false;
+        self.unsynced_writes = false;
+        self.render_cache.clear();
         self.created_at = created;
         self.metrics.used_tokens = 0;
         self.metrics.cached_tokens = 0;
@@ -1185,11 +1592,12 @@ impl TuiRuntime {
         self.cursor_chars += clean.chars().count();
     }
 
-    fn handle_app_event(&mut self, ev: AppEvent) {
+    fn handle_app_event(&mut self, ev: AppEvent) -> bool {
         match ev {
             AppEvent::Progress(p) => {
                 self.engine_loaded = p.loaded;
                 self.load_progress = p.progress;
+                true
             }
             AppEvent::LeaseFinished {
                 result,
@@ -1225,60 +1633,90 @@ impl TuiRuntime {
                         self.notice(NoticeLevel::Warning, err.to_string());
                     }
                 }
+                true
             }
             AppEvent::HeartbeatStatus(loaded) => {
                 if !loaded && self.lease_held {
                     self.lease_held = false;
                     self.engine_loaded = false;
+                    true
+                } else {
+                    false
                 }
             }
-            AppEvent::UnloadFinished(res) => match res {
-                Ok(true) => {
-                    self.notice(NoticeLevel::Info, "Qwen4 weights unloaded (RAM freed).");
-                }
-                Ok(false) => {
-                    self.notice(NoticeLevel::Info, "Qwen4 weights were already unloaded.");
-                }
-                Err(e) => self.notice(NoticeLevel::Error, e),
-            },
-            AppEvent::TurnStream(sev) => match sev {
-                ResponseStreamEvent::Created(id) => self.cur_resp_id = Some(id),
-                ResponseStreamEvent::ReasoningDelta(d) => {
-                    self.streaming.reasoning.push_str(&d);
-                }
-                ResponseStreamEvent::TextDelta(d) => {
-                    self.streaming.text.push_str(&d);
-                }
-                ResponseStreamEvent::ToolCallDone(tc) => {
-                    self.cur_tool_calls.push(tc);
-                }
-                ResponseStreamEvent::Metrics(m) => {
-                    self.metrics = m;
-                }
-                ResponseStreamEvent::Completed(resp) => {
-                    if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
-                        self.cur_resp_id = Some(id.to_string());
+            AppEvent::UnloadFinished(res) => {
+                match res {
+                    Ok(true) => {
+                        self.notice(NoticeLevel::Info, "Qwen4 weights unloaded (RAM freed).");
                     }
-                    self.update_metrics_from_response(&resp);
-                    self.cur_stop_reason = "completed".to_string();
-                }
-                ResponseStreamEvent::Incomplete(resp) => {
-                    if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
-                        self.cur_resp_id = Some(id.to_string());
+                    Ok(false) => {
+                        self.notice(NoticeLevel::Info, "Qwen4 weights were already unloaded.");
                     }
-                    self.update_metrics_from_response(&resp);
-                    self.cur_stop_reason = resp
-                        .get("incomplete_details")
-                        .and_then(|d| d.get("reason"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("incomplete")
-                        .to_string();
+                    Err(e) => self.notice(NoticeLevel::Error, e),
                 }
-                ResponseStreamEvent::Error(e) => {
-                    self.cur_stop_reason = "error".to_string();
-                    self.notice(NoticeLevel::Error, e);
+                true
+            }
+            AppEvent::HeadProbeDone { rid, resumable } => {
+                let was_aborted = self
+                    .active_abort
+                    .as_ref()
+                    .map(|a| a.load(Ordering::Relaxed))
+                    .unwrap_or(false);
+                if was_aborted || !self.streaming.active {
+                    self.streaming = StreamingView::default();
+                    self.active_abort = None;
+                    return true;
                 }
-            },
+                let prev = if resumable { Some(rid.as_str()) } else { None };
+                let payload = self.session.build_request_payload(prev);
+                let abort = self
+                    .active_abort
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                self.spawn_turn_stream(payload, abort);
+                false
+            }
+            AppEvent::TurnStream(sev) => {
+                match sev {
+                    ResponseStreamEvent::Created(id) => self.cur_resp_id = Some(id),
+                    ResponseStreamEvent::ReasoningDelta(d) => {
+                        self.streaming.reasoning.push_str(&d);
+                    }
+                    ResponseStreamEvent::TextDelta(d) => {
+                        self.streaming.text.push_str(&d);
+                    }
+                    ResponseStreamEvent::ToolCallDone(tc) => {
+                        self.cur_tool_calls.push(tc);
+                    }
+                    ResponseStreamEvent::Metrics(m) => {
+                        self.metrics = m;
+                    }
+                    ResponseStreamEvent::Completed(resp) => {
+                        if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                            self.cur_resp_id = Some(id.to_string());
+                        }
+                        self.update_metrics_from_response(&resp);
+                        self.cur_stop_reason = "completed".to_string();
+                    }
+                    ResponseStreamEvent::Incomplete(resp) => {
+                        if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                            self.cur_resp_id = Some(id.to_string());
+                        }
+                        self.update_metrics_from_response(&resp);
+                        self.cur_stop_reason = resp
+                            .get("incomplete_details")
+                            .and_then(|d| d.get("reason"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("incomplete")
+                            .to_string();
+                    }
+                    ResponseStreamEvent::Error(e) => {
+                        self.cur_stop_reason = "error".to_string();
+                        self.notice(NoticeLevel::Error, e);
+                    }
+                }
+                true
+            }
             AppEvent::TurnStreamFailed(err) => {
                 self.streaming = StreamingView::default();
                 self.active_abort = None;
@@ -1291,6 +1729,7 @@ impl TuiRuntime {
                         self.notice(NoticeLevel::Error, other.to_string());
                     }
                 }
+                true
             }
             AppEvent::TurnStreamEnded => {
                 let was_aborted = self
@@ -1310,6 +1749,12 @@ impl TuiRuntime {
                     self.cur_stop_reason.clone()
                 };
 
+                let will_run_tools = !was_aborted
+                    && stop_reason != "error"
+                    && stop_reason != "cancelled"
+                    && stop_reason != "oom_kv_pages"
+                    && !calls.is_empty();
+
                 if !reasoning.is_empty() || !text.is_empty() || !calls.is_empty() {
                     self.session.entries.push(SessionEntry::Assistant {
                         response_id: self.cur_resp_id.take(),
@@ -1318,25 +1763,30 @@ impl TuiRuntime {
                         tool_calls: calls.clone(),
                         stop_reason: stop_reason.clone(),
                     });
-                    self.persist_session();
+                    self.session_dirty = true;
+                    if !will_run_tools {
+                        self.persist_session_async();
+                    }
                 }
 
-                if !was_aborted && stop_reason != "error" && !calls.is_empty() {
-                    self.pending_tools_queue = calls;
+                if stop_reason == "oom_kv_pages" {
+                    self.notice(
+                        NoticeLevel::Warning,
+                        "Context ran out of KV cache pages. Run /compact or /new before continuing.",
+                    );
+                } else if will_run_tools {
+                    self.pending_tools_stop_reason = stop_reason;
+                    self.pending_tools_queue = calls.into();
                     self.kick_next_tool();
                 }
+                true
             }
             AppEvent::ApprovalRequested { prompt, reply } => {
                 self.pending_approval_reply = Some(reply);
                 self.modal = Some(ActiveModal::ApproveTool { prompt });
+                true
             }
-            AppEvent::ToolFinished {
-                call_id,
-                tool_name,
-                output_value,
-                display_text,
-                is_error,
-            } => {
+            AppEvent::ToolBatchFinished(results) => {
                 let was_aborted = self
                     .active_abort
                     .as_ref()
@@ -1346,13 +1796,16 @@ impl TuiRuntime {
                 self.streaming.active = false;
                 self.streaming.active_tool = None;
                 self.active_abort = None;
-                self.session.entries.push(SessionEntry::ToolResult {
-                    call_id,
-                    tool_name,
-                    output_value,
-                    display_text,
-                    is_error,
-                });
+                for res in results {
+                    self.session.entries.push(SessionEntry::ToolResult {
+                        call_id: res.call_id,
+                        tool_name: res.tool_name,
+                        output_value: res.output_value,
+                        display_text: res.display_text,
+                        is_error: res.is_error,
+                    });
+                }
+                self.session_dirty = true;
                 if was_aborted {
                     // Record aborted results for any remaining queued tool calls so there are
                     // no orphaned function_call items, and do NOT trigger a new model turn.
@@ -1367,10 +1820,12 @@ impl TuiRuntime {
                             is_error: true,
                         });
                     }
+                    self.persist_session_async();
                     self.notice(NoticeLevel::Warning, "Tool execution aborted.");
                 } else {
                     self.kick_next_tool();
                 }
+                true
             }
             AppEvent::CompactionFinished(res) => {
                 self.streaming.active = false;
@@ -1379,7 +1834,8 @@ impl TuiRuntime {
                     Ok((summary, file_tags)) => {
                         let full = format!("{}{}", summary.trim(), file_tags);
                         self.session.entries.push(SessionEntry::Compaction { summary: full });
-                        self.persist_session();
+                        self.session_dirty = true;
+                        self.persist_session_async();
                         self.notice(
                             NoticeLevel::Info,
                             "Context compacted. Next turn will start a fresh checkpoint from summary.",
@@ -1387,6 +1843,7 @@ impl TuiRuntime {
                     }
                     Err(e) => self.notice(NoticeLevel::Error, format!("Compaction failed: {e}")),
                 }
+                true
             }
             AppEvent::BangFinished {
                 command,
@@ -1405,7 +1862,8 @@ impl TuiRuntime {
                         format!("Ran `{command}`\n```\n{output}\n```")
                     };
                     self.session.entries.push(SessionEntry::User { text: formatted });
-                    self.persist_session();
+                    self.session_dirty = true;
+                    self.persist_session_async();
                 } else {
                     let lvl = if is_error {
                         NoticeLevel::Warning
@@ -1414,13 +1872,20 @@ impl TuiRuntime {
                     };
                     self.notice(lvl, format!("$ {command}\n{output}"));
                 }
+                true
             }
             AppEvent::ResumeListReady { text, ids } => {
                 self.last_resume_list = ids;
                 self.notice(NoticeLevel::Info, text);
+                true
             }
             AppEvent::ResumeLoaded { saved, cached } => {
                 self.apply_resumed_session(*saved, cached);
+                true
+            }
+            AppEvent::ResumeLoadError(err) => {
+                self.notice(NoticeLevel::Error, err);
+                true
             }
         }
     }
@@ -1691,55 +2156,115 @@ pub async fn run_tui_with_session(
 
     let mut term_events = EventStream::new();
     let mut ui_tick = tokio::time::interval(Duration::from_millis(80));
+    ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut hb_tick = tokio::time::interval(Duration::from_millis(args.heartbeat_ms.max(2000)));
     hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    let mut dirty_draw = true;
+    let frame_interval = Duration::from_millis(33);
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let deferred_sleep = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(deferred_sleep);
+    let mut deferred_armed = false;
+
     let loop_res: Result<(), String> = async {
         loop {
-            let mut outcome = UiRenderOutcome::default();
-            terminal
-                .draw(|f| {
-                    let view = UiViewState {
-                        model_id: &rt.session.model_id,
-                        thinking_level: &rt.session.thinking_level,
-                        engine_loaded: rt.engine_loaded,
-                        load_progress: &rt.load_progress,
-                        metrics: &rt.metrics,
-                        max_ctx: rt.session.context_window,
-                        entries: &rt.session.entries,
-                        streaming: &rt.streaming,
-                        show_thinking: rt.show_thinking,
-                        scroll: rt.scroll,
-                        input: &rt.input,
-                        cursor_chars: rt.cursor_chars,
-                        input_scroll_row: rt.input_scroll_row,
-                        modal: rt.modal.as_ref(),
-                        tick: rt.tick,
-                    };
-                    outcome = render_ui(f, &view);
-                })
-                .map_err(|e| format!("Terminal draw error: {e}"))?;
-            rt.apply_render_outcome(outcome);
-
             if rt.should_quit {
                 break;
             }
 
+            if dirty_draw {
+                let mut outcome = UiRenderOutcome::default();
+                terminal
+                    .draw(|f| {
+                        let view = UiViewState {
+                            model_id: &rt.session.model_id,
+                            thinking_level: &rt.session.thinking_level,
+                            engine_loaded: rt.engine_loaded,
+                            load_progress: &rt.load_progress,
+                            metrics: &rt.metrics,
+                            max_ctx: rt.session.context_window,
+                            entries: &rt.session.entries,
+                            streaming: &rt.streaming,
+                            show_thinking: rt.show_thinking,
+                            scroll: rt.scroll,
+                            input: &rt.input,
+                            cursor_chars: rt.cursor_chars,
+                            input_scroll_row: rt.input_scroll_row,
+                            modal: rt.modal.as_ref(),
+                            tick: rt.tick,
+                        };
+                        outcome = render_ui_cached(
+                            f,
+                            &view,
+                            &rt.session.session_id,
+                            &mut rt.render_cache,
+                        );
+                    })
+                    .map_err(|e| format!("Terminal draw error: {e}"))?;
+                rt.apply_render_outcome(outcome);
+                dirty_draw = false;
+                deferred_armed = false;
+                last_draw = Instant::now();
+            }
+
+            let animate = rt.streaming.active || rt.load_progress.state == "loading";
+
             tokio::select! {
                 Some(ev) = app_rx.recv() => {
-                    rt.handle_app_event(ev);
+                    let mut immediate = !is_throttlable_app_event(&ev);
+                    let mut changed = rt.handle_app_event(ev);
+                    for _ in 0..256 {
+                        match app_rx.try_recv() {
+                            Ok(next_ev) => {
+                                if !is_throttlable_app_event(&next_ev) {
+                                    immediate = true;
+                                }
+                                changed |= rt.handle_app_event(next_ev);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if changed {
+                        if immediate || last_draw.elapsed() >= frame_interval {
+                            dirty_draw = true;
+                        } else if !deferred_armed {
+                            let rem = frame_interval.saturating_sub(last_draw.elapsed());
+                            deferred_sleep.as_mut().reset(tokio::time::Instant::now() + rem);
+                            deferred_armed = true;
+                        }
+                    }
                 }
                 maybe_term = term_events.next() => {
                     match maybe_term {
-                        Some(Ok(Event::Key(key))) => rt.handle_key(key),
-                        Some(Ok(Event::Paste(data))) => rt.handle_paste(&data),
-                        Some(Ok(Event::Resize(_, _))) => {}
+                        Some(Ok(Event::Key(key))) => {
+                            rt.handle_key(key);
+                            dirty_draw = true;
+                        }
+                        Some(Ok(Event::Paste(data))) => {
+                            rt.handle_paste(&data);
+                            dirty_draw = true;
+                        }
+                        Some(Ok(Event::Resize(_, _))) => {
+                            dirty_draw = true;
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => break,
                     }
                 }
-                _ = ui_tick.tick() => {
+                _ = &mut deferred_sleep, if deferred_armed => {
+                    deferred_armed = false;
+                    dirty_draw = true;
+                }
+                _ = ui_tick.tick(), if animate => {
                     rt.tick = rt.tick.wrapping_add(1);
+                    dirty_draw = true;
                 }
                 _ = hb_tick.tick() => {
                     if rt.lease_held && lease_enabled() {
@@ -1754,14 +2279,30 @@ pub async fn run_tui_with_session(
                         });
                     }
                 }
+                _ = async {
+                    #[cfg(unix)]
+                    {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    rt.should_quit = true;
+                }
             }
         }
         Ok(())
     }
     .await;
 
-    // Persist session state on exit and cleanly restore terminal + release lease!
-    rt.persist_session();
+    // Persist any unsaved session state on exit (with fsync) and restore terminal + release lease.
+    rt.persist_session_sync(true);
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
@@ -1902,6 +2443,23 @@ mod tests {
         rt.handle_slash_command("resume 1");
         assert_eq!(rt.session.session_id, orig_sid);
         assert_eq!(rt.session.latest_response_id(), Some("resp_saved_1"));
+
+        // Verify persist_session_sync flushes when an async save is pending (saved_gen < save_gen)
+        // and clears unsynced_writes on exit fsync.
+        rt.session.entries.push(SessionEntry::User {
+            text: "Unsaved pending turn".into(),
+        });
+        rt.save_gen.fetch_add(1, Ordering::SeqCst);
+        rt.session_dirty = false;
+        rt.unsynced_writes = true;
+        rt.persist_session_sync(true);
+        assert!(!rt.unsynced_writes);
+        assert_eq!(rt.saved_gen.load(Ordering::SeqCst), rt.save_gen.load(Ordering::SeqCst));
+        let reloaded = load_session(&sessions_dir, &orig_sid).unwrap();
+        assert!(reloaded
+            .entries
+            .iter()
+            .any(|e| matches!(e, SessionEntry::User { text } if text == "Unsaved pending turn")));
     }
 
     #[test]
@@ -1952,5 +2510,109 @@ mod tests {
         assert!(!rt.streaming.active);
         assert!(rt.streaming.reasoning.is_empty());
         assert!(rt.streaming.text.is_empty());
+    }
+
+    #[test]
+    fn validate_tool_call_enforces_stop_reason_known_and_selected_tools() {
+        let tc = |name: &str, args: &str| ClientToolCall {
+            fc_id: "fc_1".into(),
+            call_id: "call_1".into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        let only_read = vec!["read".to_string()];
+
+        // Allowed selected tool on completed turn succeeds.
+        assert!(validate_tool_call(&tc("read", r#"{"path":"foo.txt"}"#), "completed", &only_read).is_ok());
+
+        // Disabled built-in tool (not in selected_tools) is rejected even though it is known.
+        let disabled_err = validate_tool_call(&tc("bash", r#"{"command":"ls"}"#), "completed", &only_read)
+            .unwrap_err();
+        assert!(disabled_err.contains("disabled"), "got: {disabled_err}");
+
+        // Removed search tools are unknown.
+        for removed in ["grep", "find", "ls"] {
+            let err = validate_tool_call(&tc(removed, "{}"), "completed", &only_read).unwrap_err();
+            assert!(err.contains("not found"), "{removed}: {err}");
+        }
+
+        // Any non-completed stop_reason rejects execution to prevent truncated args.
+        for reason in ["max_output_tokens", "oom_kv_pages", "incomplete"] {
+            let err = validate_tool_call(&tc("read", r#"{"path":"foo.txt"}"#), reason, &only_read)
+                .unwrap_err();
+            assert!(err.contains(reason), "{reason}: {err}");
+        }
+    }
+
+    #[test]
+    fn oom_kv_pages_does_not_auto_dispatch_tools() {
+        let mut rt = test_runtime();
+        rt.cur_stop_reason = "oom_kv_pages".into();
+        rt.cur_tool_calls.push(ClientToolCall {
+            fc_id: "fc_oom".into(),
+            call_id: "call_oom".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"Cargo.toml"}"#.into(),
+        });
+        rt.handle_app_event(AppEvent::TurnStreamEnded);
+
+        assert!(!rt.tool_running);
+        assert!(rt.pending_tools_queue.is_empty());
+        assert!(rt.session.entries.iter().any(|e| matches!(
+            e,
+            SessionEntry::Notice { level: NoticeLevel::Warning, text } if text.contains("KV cache")
+        )));
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_batch_preserves_exact_call_id_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "ALPHA_CONTENT\n").unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "BETA_CONTENT\n").unwrap();
+
+        let calls = vec![
+            ClientToolCall {
+                fc_id: "fc_1".into(),
+                call_id: "call_a".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            ClientToolCall {
+                fc_id: "fc_2".into(),
+                call_id: "call_bad".into(),
+                name: "read".into(),
+                arguments: "{bad json".into(),
+            },
+            ClientToolCall {
+                fc_id: "fc_3".into(),
+                call_id: "call_b".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"b.txt"}"#.into(),
+            },
+        ];
+        let selected = vec!["read".to_string()];
+        let env = SessionToolEnv {
+            session_id: "s1".into(),
+            provider: "qwen4".into(),
+            model: "test".into(),
+            reasoning_level: "medium".into(),
+        };
+
+        let results = execute_read_only_batch(
+            &calls,
+            "completed",
+            &selected,
+            tmp.path(),
+            &env,
+            false,
+            false,
+            None,
+        )
+        .await;
+        let ids: Vec<&str> = results.iter().map(|r| r.call_id.as_str()).collect();
+        assert_eq!(ids, vec!["call_a", "call_bad", "call_b"]);
+        assert!(!results[0].is_error && results[0].display_text.contains("ALPHA_CONTENT"));
+        assert!(results[1].is_error);
+        assert!(!results[2].is_error && results[2].display_text.contains("BETA_CONTENT"));
     }
 }
