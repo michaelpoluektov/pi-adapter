@@ -24,11 +24,15 @@ use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient, ResponseStream
 use chardx::config::{ChatArgs, Cli, Commands};
 use chardx::engine::{
     DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, EngineLaunchConfig,
-    LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine,
+    LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine, format_decode_cmd,
 };
 use chardx::manager::{EngineManager, EngineManagerOptions, LoadProgressSnapshot, MemoryCheck};
-use chardx::qwen4_format::{TempImageFiles, encode_system_prefix};
-use chardx::responses_api::{HarnessConfig, ResponsesService};
+use chardx::qwen4_format::{
+    TempImageFiles, encode_system_prefix, prompt_ends_in_think,
+};
+use chardx::responses_api::{
+    HarnessConfig, ResponsesService, SamplingRequestParams, resolve_decode_options,
+};
 use chardx::server::build_router;
 use chardx::state_store::{CommitParams, StateStore, StoreError, hash_prefix_tokens};
 use chardx::tokenizer::Qwen4Tokenizer;
@@ -59,6 +63,7 @@ struct FakeState {
     tokens: Vec<u32>,
     reply_scripts: VecDeque<Vec<u32>>,
     ops: Vec<FakeOp>,
+    decode_opts: Vec<DecodeOptions>,
 }
 
 struct FakeEngine {
@@ -93,12 +98,17 @@ impl FakeEngine {
                 tokens: Vec::new(),
                 reply_scripts: scripts.into_iter().collect(),
                 ops: Vec::new(),
+                decode_opts: Vec::new(),
             }),
         })
     }
 
     fn ops(&self) -> Vec<FakeOp> {
         self.state.lock().unwrap().ops.clone()
+    }
+
+    fn decode_opts(&self) -> Vec<DecodeOptions> {
+        self.state.lock().unwrap().decode_opts.clone()
     }
 
     fn clear_ops(&self) {
@@ -149,11 +159,12 @@ impl EngineClient for FakeEngine {
         &self,
         _slot: usize,
         max_new: usize,
-        _opts: &DecodeOptions,
+        opts: &DecodeOptions,
         mut on_token: Option<&mut dyn FnMut(u32)>,
         _abort: Option<&Arc<AtomicBool>>,
     ) -> Result<DecodeResult, EngineError> {
         let mut st = self.state.lock().unwrap();
+        st.decode_opts.push(opts.clone());
         let script = st.reply_scripts.pop_front().unwrap_or_else(|| {
             let mut v = self.tok.encode_data("plan");
             v.push(self.tok.id_think_end());
@@ -2393,4 +2404,148 @@ fn prefix_cache_respects_lru_disk_quota_and_cli_parses_resume() {
     ] {
         assert!(Cli::try_parse_from(legacy).is_err(), "legacy flag should be rejected: {legacy:?}");
     }
+}
+
+#[tokio::test]
+async fn phase_dependent_sampling_defaults_overrides_and_think_detection() {
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let eng = FakeEngine::new(tok.clone(), vec![]);
+    let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(
+        eng.clone(),
+        None,
+        tok.clone(),
+        store,
+        HarnessConfig::default(),
+    );
+    let (http, srv_handle) = spawn_test_server(svc).await;
+
+    // 1. Thinking ON (default effort=high, no explicit temperature):
+    //    temp=1.0, top_p=0.95, top_k=20, post_temp=0.3, dynamic think IDs, in_think=true
+    let (st, _) = http
+        .post_json(
+            "/v1/responses",
+            &json!({ "input": "plan this", "stream": false }),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    // 2. Thinking OFF via reasoning.effort="off": temp=0.7, top_p=0.80, top_k=20, no post_temp
+    let (st, _) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "input": "quick answer",
+                "reasoning": { "effort": "off" },
+                "stream": false
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    // 3. Thinking OFF via thinking=false: temp=0.7, top_p=0.80, top_k=20, no post_temp
+    let (st, _) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "input": "quick answer 2",
+                "thinking": false,
+                "stream": false
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    // 4. Explicit caller temperature override (thinking ON): forward untouched & disable post_temp
+    let (st, _) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "input": "deterministic",
+                "temperature": 0.4,
+                "stream": false
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    // 5. Explicit caller top_p with thinking OFF preserves temp=0.7 default and uses caller top_p
+    let (st, _) = http
+        .post_json(
+            "/v1/responses",
+            &json!({
+                "input": "custom top_p",
+                "reasoning": { "effort": "none" },
+                "top_p": 0.9,
+                "stream": false
+            }),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    srv_handle.abort();
+
+    let opts = eng.decode_opts();
+    assert_eq!(opts.len(), 5);
+
+    // Case 1: Thinking ON phase switching
+    assert!((opts[0].temperature - 1.0).abs() < 1e-9);
+    assert!((opts[0].top_p - 0.95).abs() < 1e-9);
+    assert_eq!(opts[0].top_k, 20);
+    assert_eq!(opts[0].post_temp, Some(0.3));
+    assert_eq!(opts[0].think_start_id, Some(tok.id_think_start()));
+    assert_eq!(opts[0].think_end_id, Some(tok.id_think_end()));
+    assert!(opts[0].in_think);
+    let wire_on = format_decode_cmd(0, 64, &opts[0]);
+    assert!(wire_on.contains("post_temp=0.300000"));
+    assert!(wire_on.contains(&format!("think_start_id={}", tok.id_think_start())));
+    assert!(wire_on.contains(&format!("think_end_id={}", tok.id_think_end())));
+    assert!(wire_on.contains("in_think=1"));
+
+    // Case 2 & 3: Thinking OFF (effort=off & thinking=false)
+    for o in [&opts[1], &opts[2]] {
+        assert!((o.temperature - 0.7).abs() < 1e-9);
+        assert!((o.top_p - 0.80).abs() < 1e-9);
+        assert_eq!(o.top_k, 20);
+        assert_eq!(o.post_temp, None);
+        assert_eq!(o.think_start_id, None);
+        assert_eq!(o.think_end_id, None);
+        assert!(!o.in_think);
+        let wire_off = format_decode_cmd(0, 64, o);
+        assert!(!wire_off.contains("post_temp="));
+    }
+
+    // Case 4: Explicit caller temperature override disables phase switching
+    assert!((opts[3].temperature - 0.4).abs() < 1e-9);
+    assert!((opts[3].top_p - 0.95).abs() < 1e-9);
+    assert_eq!(opts[3].post_temp, None);
+    assert!(!opts[3].in_think);
+    assert!(!format_decode_cmd(0, 64, &opts[3]).contains("post_temp="));
+
+    // Case 5: Thinking OFF + caller top_p override
+    assert!((opts[4].temperature - 0.7).abs() < 1e-9);
+    assert!((opts[4].top_p - 0.9).abs() < 1e-9);
+    assert_eq!(opts[4].post_temp, None);
+
+    // 6. Open-<think> prompt detection & absent-token tokenizer fallback
+    let (ts, te) = (tok.id_think_start(), tok.id_think_end());
+    assert!(prompt_ends_in_think(&[1, 2, ts], ts, te));
+    assert!(prompt_ends_in_think(&[1, ts, 10, te, 20, ts, 11], ts, te));
+    assert!(!prompt_ends_in_think(&[1, ts, 10, te], ts, te));
+    assert!(!prompt_ends_in_think(&[1, ts, 10, te, 20], ts, te));
+    assert!(!prompt_ends_in_think(&[1, 2, 3], ts, te));
+
+    let cfg = HarnessConfig::default();
+    let req_default = SamplingRequestParams::default();
+    let no_open = resolve_decode_options(&cfg, "high", &req_default, Some((ts, te)), &[1, 2, 3]);
+    assert_eq!(no_open.post_temp, Some(0.3));
+    assert!(!no_open.in_think);
+    assert!(format_decode_cmd(0, 64, &no_open).contains("in_think=0"));
+
+    let missing_toks = resolve_decode_options(&cfg, "high", &req_default, None, &[1, 2, ts]);
+    assert!((missing_toks.temperature - 1.0).abs() < 1e-9);
+    assert_eq!(missing_toks.post_temp, None);
+    assert_eq!(missing_toks.think_start_id, None);
+    assert!(!missing_toks.in_think);
 }

@@ -264,6 +264,13 @@ pub fn normalize_effort(reasoning: Option<&Value>, default: &str) -> String {
     };
     match eff_str.trim().to_ascii_lowercase().as_str() {
         "off" | "none" | "false" => "off".to_string(),
+        "true" => {
+            if default == "off" {
+                "high".to_string()
+            } else {
+                default.to_string()
+            }
+        }
         "minimal" | "low" => "low".to_string(),
         "medium" | "high" => "high".to_string(),
         "xhigh" => "xhigh".to_string(),
@@ -980,6 +987,24 @@ fn encode_generation_prompt(tok: &Qwen4Tokenizer, effort: &str, ids: &mut Vec<u3
     if effort == "off" {
         ids.push(tok.id_think_end());
     }
+}
+
+/// Returns `true` iff `prompt_tokens` ends inside an open `<think>` block
+/// (scanning backwards encounters `think_start_id` before `think_end_id`).
+pub fn prompt_ends_in_think(
+    prompt_tokens: &[u32],
+    think_start_id: u32,
+    think_end_id: u32,
+) -> bool {
+    for &tid in prompt_tokens.iter().rev() {
+        if tid == think_end_id {
+            return false;
+        }
+        if tid == think_start_id {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

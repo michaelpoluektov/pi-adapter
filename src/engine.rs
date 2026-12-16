@@ -87,6 +87,11 @@ pub struct DecodeOptions {
     pub seed: u64,
     pub spec: i32,
     pub stop_ids: Vec<u32>,
+    /// Optional phase-dependent temperature outside `<think>...</think>` (`None` disables switching).
+    pub post_temp: Option<f64>,
+    pub think_start_id: Option<u32>,
+    pub think_end_id: Option<u32>,
+    pub in_think: bool,
 }
 
 impl Default for DecodeOptions {
@@ -99,8 +104,52 @@ impl Default for DecodeOptions {
             seed: 0,
             spec: -1,
             stop_ids: Vec::new(),
+            post_temp: None,
+            think_start_id: None,
+            think_end_id: None,
+            in_think: false,
         }
     }
+}
+
+pub fn format_decode_cmd(slot: usize, max_new: usize, opts: &DecodeOptions) -> String {
+    let mut parts = vec![
+        "DECODE".to_string(),
+        slot.to_string(),
+        max_new.max(1).to_string(),
+        format!("temp={:.6}", opts.temperature),
+        format!("top_p={:.6}", opts.top_p),
+        format!("top_k={}", opts.top_k),
+        format!("min_p={:.6}", opts.min_p),
+    ];
+    if let Some(post_temp) = opts.post_temp
+        && post_temp >= 0.0
+    {
+        parts.push(format!("post_temp={post_temp:.6}"));
+        if let Some(ts) = opts.think_start_id {
+            parts.push(format!("think_start_id={ts}"));
+        }
+        if let Some(te) = opts.think_end_id {
+            parts.push(format!("think_end_id={te}"));
+        }
+        parts.push(format!("in_think={}", usize::from(opts.in_think)));
+    }
+    if opts.seed != 0 {
+        parts.push(format!("seed={}", opts.seed));
+    }
+    if opts.spec == 0 || opts.spec == 1 {
+        parts.push(format!("spec={}", opts.spec));
+    }
+    if !opts.stop_ids.is_empty() {
+        let s = opts
+            .stop_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("stop={s}"));
+    }
+    parts.join(" ")
 }
 
 #[derive(Debug, Clone)]
@@ -795,31 +844,8 @@ impl EngineClient for SubprocessEngine {
             .lock()
             .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
 
-        let mut parts = vec![
-            "DECODE".to_string(),
-            slot.to_string(),
-            max_new.max(1).to_string(),
-            format!("temp={:.6}", opts.temperature),
-            format!("top_p={:.6}", opts.top_p),
-            format!("top_k={}", opts.top_k),
-            format!("min_p={:.6}", opts.min_p),
-        ];
-        if opts.seed != 0 {
-            parts.push(format!("seed={}", opts.seed));
-        }
-        if opts.spec == 0 || opts.spec == 1 {
-            parts.push(format!("spec={}", opts.spec));
-        }
-        if !opts.stop_ids.is_empty() {
-            let s = opts
-                .stop_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            parts.push(format!("stop={s}"));
-        }
-        self.send_line(&parts.join(" "))?;
+        let line = format_decode_cmd(slot, max_new, opts);
+        self.send_line(&line)?;
 
         let _watcher = AbortWatcherGuard::start(&self.stdin, slot, abort);
 
@@ -1000,5 +1026,39 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--mtp-max-n", "12"]));
         assert!(argv.windows(2).any(|w| w == ["--mtp-expert-model", "tierb"]));
         assert!(argv.iter().any(|a| a == "--no-mtp-screen"));
+    }
+
+    #[test]
+    fn format_decode_cmd_emits_phase_temp_only_when_enabled() {
+        let base = DecodeOptions {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            ..DecodeOptions::default()
+        };
+        let cmd_off = format_decode_cmd(0, 128, &base);
+        assert!(cmd_off.starts_with("DECODE 0 128 temp=0.700000 top_p=0.800000 top_k=20"));
+        assert!(!cmd_off.contains("post_temp="));
+        assert!(!cmd_off.contains("think_start_id="));
+        assert!(!cmd_off.contains("in_think="));
+
+        let phase = DecodeOptions {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            post_temp: Some(0.3),
+            think_start_id: Some(248068),
+            think_end_id: Some(248069),
+            in_think: true,
+            ..DecodeOptions::default()
+        };
+        let cmd_on = format_decode_cmd(0, 256, &phase);
+        assert!(cmd_on.contains("temp=1.000000"));
+        assert!(cmd_on.contains("top_p=0.950000"));
+        assert!(cmd_on.contains("top_k=20"));
+        assert!(cmd_on.contains("post_temp=0.300000"));
+        assert!(cmd_on.contains("think_start_id=248068"));
+        assert!(cmd_on.contains("think_end_id=248069"));
+        assert!(cmd_on.contains("in_think=1"));
     }
 }

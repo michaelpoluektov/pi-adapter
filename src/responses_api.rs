@@ -12,7 +12,7 @@ use crate::manager::{
 use crate::qwen4_format::{
     DEFAULT_MAX_TOOL_OUTPUT_TOKENS, ParsedToolCall, Qwen4StreamParser, StreamEvent,
     TempImageFiles, encode_delta_prompt, encode_full_prompt_split, encode_system_prefix,
-    normalize_effort,
+    normalize_effort, prompt_ends_in_think,
 };
 use crate::state_store::{
     CommitParams, PrefixPrepare, StateStore, StoreError, hash_prefix_tokens,
@@ -81,7 +81,10 @@ pub struct HarnessConfig {
     pub default_max_output_tokens: usize,
     pub max_tool_output_tokens: usize,
     pub default_temperature: f64,
+    pub default_post_temperature: f64,
     pub default_top_p: f64,
+    pub default_non_thinking_temperature: f64,
+    pub default_non_thinking_top_p: f64,
     pub default_top_k: usize,
     pub default_min_p: f64,
     pub default_spec: i32,
@@ -95,11 +98,79 @@ impl Default for HarnessConfig {
             default_max_output_tokens: 8192,
             max_tool_output_tokens: DEFAULT_MAX_TOOL_OUTPUT_TOKENS,
             default_temperature: 1.0,
+            default_post_temperature: 0.3,
             default_top_p: 0.95,
+            default_non_thinking_temperature: 0.7,
+            default_non_thinking_top_p: 0.80,
             default_top_k: 20,
             default_min_p: 0.0,
             default_spec: -1,
         }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SamplingRequestParams {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<usize>,
+    pub min_p: Option<f64>,
+    pub seed: Option<u64>,
+    pub spec: Option<i32>,
+}
+
+/// Resolve effective engine `DECODE` sampling options for a turn:
+/// - Thinking ON without explicit `temperature`: `temp=1.0`, `top_p=0.95` (unless overridden),
+///   `top_k=20`, plus phase switching (`post_temp=0.3`, dynamic `<think>`/`</think>` IDs, `in_think`).
+/// - Thinking OFF (`effort == "off"`): `temp=0.7`, `top_p=0.80` (unless overridden), `top_k=20`, no `post_temp`.
+/// - Explicit caller `temperature`: forward caller's `temperature` untouched and omit `post_temp`.
+pub fn resolve_decode_options(
+    cfg: &HarnessConfig,
+    effective_effort: &str,
+    req: &SamplingRequestParams,
+    think_ids: Option<(u32, u32)>,
+    prompt_tokens: &[u32],
+) -> DecodeOptions {
+    let thinking_on = effective_effort != "off";
+    let default_temp = if thinking_on {
+        cfg.default_temperature
+    } else {
+        cfg.default_non_thinking_temperature
+    };
+    let default_top_p = if thinking_on {
+        cfg.default_top_p
+    } else {
+        cfg.default_non_thinking_top_p
+    };
+
+    let (post_temp, think_start_id, think_end_id, in_think) =
+        if thinking_on && req.temperature.is_none() && cfg.default_post_temperature >= 0.0 {
+            if let Some((ts, te)) = think_ids {
+                (
+                    Some(cfg.default_post_temperature),
+                    Some(ts),
+                    Some(te),
+                    prompt_ends_in_think(prompt_tokens, ts, te),
+                )
+            } else {
+                (None, None, None, false)
+            }
+        } else {
+            (None, None, None, false)
+        };
+
+    DecodeOptions {
+        temperature: req.temperature.unwrap_or(default_temp),
+        top_p: req.top_p.unwrap_or(default_top_p),
+        top_k: req.top_k.unwrap_or(cfg.default_top_k),
+        min_p: req.min_p.unwrap_or(cfg.default_min_p),
+        seed: req.seed.unwrap_or(0),
+        spec: req.spec.unwrap_or(cfg.default_spec),
+        stop_ids: Vec::new(),
+        post_temp,
+        think_start_id,
+        think_end_id,
+        in_think,
     }
 }
 
@@ -352,7 +423,11 @@ impl ResponsesService {
                 ));
             }
         };
-        let effort = normalize_effort(obj.get("reasoning"), &self.cfg.default_effort);
+        let reasoning_opt = obj
+            .get("reasoning")
+            .filter(|v| !v.is_null())
+            .or_else(|| obj.get("thinking").filter(|v| !v.is_null()));
+        let effort = normalize_effort(reasoning_opt, &self.cfg.default_effort);
 
         // Background warmup must never trigger a model load or 507 insufficient_memory error.
         if let Some(mgr) = &self.manager
@@ -513,7 +588,11 @@ impl ResponsesService {
             ));
         }
 
-        let effort = normalize_effort(obj.get("reasoning"), &self.cfg.default_effort);
+        let reasoning_opt = obj
+            .get("reasoning")
+            .filter(|v| !v.is_null())
+            .or_else(|| obj.get("thinking").filter(|v| !v.is_null()));
+        let effort = normalize_effort(reasoning_opt, &self.cfg.default_effort);
         let max_out = obj
             .get("max_output_tokens")
             .or_else(|| obj.get("max_tokens"))
@@ -522,31 +601,13 @@ impl ResponsesService {
             .unwrap_or(self.cfg.default_max_output_tokens)
             .max(1);
 
-        let decode_opts = DecodeOptions {
-            temperature: obj
-                .get("temperature")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(self.cfg.default_temperature),
-            top_p: obj
-                .get("top_p")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(self.cfg.default_top_p),
-            top_k: obj
-                .get("top_k")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(self.cfg.default_top_k),
-            min_p: obj
-                .get("min_p")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(self.cfg.default_min_p),
-            seed: obj.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
-            spec: obj
-                .get("spec")
-                .and_then(|v| v.as_i64())
-                .map(|n| n as i32)
-                .unwrap_or(self.cfg.default_spec),
-            stop_ids: Vec::new(),
+        let sampling_req = SamplingRequestParams {
+            temperature: obj.get("temperature").and_then(|v| v.as_f64()),
+            top_p: obj.get("top_p").and_then(|v| v.as_f64()),
+            top_k: obj.get("top_k").and_then(|v| v.as_u64()).map(|n| n as usize),
+            min_p: obj.get("min_p").and_then(|v| v.as_f64()),
+            seed: obj.get("seed").and_then(|v| v.as_u64()),
+            spec: obj.get("spec").and_then(|v| v.as_i64()).map(|n| n as i32),
         };
         let store_flag = obj.get("store").and_then(|v| v.as_bool()).unwrap_or(true);
 
@@ -569,7 +630,7 @@ impl ResponsesService {
             tools,
             &effort,
             max_out,
-            decode_opts,
+            &sampling_req,
             store_flag,
             SseEmitter::new(emit_sse),
             abort,
@@ -599,7 +660,7 @@ impl ResponsesService {
         tools: Option<&[Value]>,
         effort: &str,
         max_out: usize,
-        decode_opts: DecodeOptions,
+        sampling_req: &SamplingRequestParams,
         store_flag: bool,
         mut emitter: SseEmitter<'_>,
         abort: Option<&Arc<AtomicBool>>,
@@ -959,6 +1020,13 @@ impl ResponsesService {
         }
 
         // 4. Streaming DECODE + OpenAI Responses SSE state machine + smooth live TPS telemetry
+        let decode_opts = resolve_decode_options(
+            &self.cfg,
+            &effective_effort,
+            sampling_req,
+            self.tok.think_token_ids(),
+            &prompt_tokens_for_commit,
+        );
         let mut parser =
             Qwen4StreamParser::new(self.tok.clone(), effective_effort != "off", tools);
         let mut state = SseTurnState::new();
