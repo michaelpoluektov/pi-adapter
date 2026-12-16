@@ -199,6 +199,9 @@ pub trait EngineClient: Send + Sync {
     fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<(), EngineError>;
     fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError>;
     fn vision_status(&self) -> Result<HashMap<String, String>, EngineError>;
+    fn is_alive(&self) -> bool {
+        true
+    }
     fn close(&self);
 }
 
@@ -492,7 +495,6 @@ impl Drop for AbortWatcherGuard {
 }
 
 struct SubprocessIo {
-    child: Option<Child>,
     stdout_rx: mpsc::Receiver<Result<String, String>>,
 }
 
@@ -500,6 +502,7 @@ pub struct SubprocessEngine {
     info: EngineInfo,
     model_fingerprint: String,
     io: Mutex<SubprocessIo>,
+    child: Mutex<Option<Child>>,
     stdin: Arc<Mutex<Option<BufWriter<ChildStdin>>>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
@@ -519,22 +522,12 @@ impl SubprocessEngine {
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            let parent_pid = unsafe { libc::getpid() };
-            unsafe {
-                cmd.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent_pid {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
-        }
+        // Do NOT set Linux `PR_SET_PDEATHSIG` here: on Linux, `PDEATHSIG` fires when the
+        // spawning OS thread (`task_struct`) exits — not when the parent process exits.
+        // Because `EngineManager::ensure_loaded` runs inside `tokio::task::spawn_blocking`,
+        // Tokio reaps idle blocking threads after ~10s, which would spuriously SIGTERM a
+        // live `qwen4-engine` between turns. Orphan cleanup is already handled by stdin-EOF
+        // exit in `qwen4-engine --serve`, `SubprocessEngine::drop()`, and systemd cgroups.
 
         let mut child = cmd.spawn().map_err(|e| {
             EngineError::generic(format!("Failed to spawn {}: {e}", argv.join(" ")))
@@ -621,10 +614,8 @@ impl SubprocessEngine {
                 ..EngineInfo::default()
             },
             model_fingerprint: cfg.fingerprint(),
-            io: Mutex::new(SubprocessIo {
-                child: Some(child),
-                stdout_rx: rx,
-            }),
+            io: Mutex::new(SubprocessIo { stdout_rx: rx }),
+            child: Mutex::new(Some(child)),
             stdin,
             stderr_tail,
         };
@@ -737,12 +728,13 @@ impl SubprocessEngine {
         writer.flush().map_err(|e| io_err("flush", e))
     }
 
-    fn eof_error(&self, io: &mut SubprocessIo) -> EngineError {
-        let rc = io
-            .child
-            .as_mut()
-            .and_then(|c| c.try_wait().ok().flatten())
-            .and_then(|s| s.code());
+    fn eof_error(&self) -> EngineError {
+        let rc = self.child.lock().ok().and_then(|mut guard| {
+            guard
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+                .and_then(|s| s.code())
+        });
         EngineError::generic(format!("Engine EOF (rc={rc:?}):\n{}", self.stderr_summary()))
     }
 
@@ -753,12 +745,12 @@ impl SubprocessEngine {
                 "Engine stdout read error ({e}):\n{}",
                 self.stderr_summary()
             ))),
-            Err(_) => Err(self.eof_error(io)),
+            Err(_) => Err(self.eof_error()),
         }
     }
 
     fn readline_timeout(&self, timeout: Duration) -> Result<String, EngineError> {
-        let mut io = self
+        let io = self
             .io
             .lock()
             .map_err(|_| EngineError::generic("Engine IO mutex poisoned"))?;
@@ -772,7 +764,7 @@ impl SubprocessEngine {
                 "Engine timed out waiting for output:\n{}",
                 self.stderr_summary()
             ))),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.eof_error(&mut io)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.eof_error()),
         }
     }
 
@@ -997,6 +989,16 @@ impl EngineClient for SubprocessEngine {
         self.kv_command("VISION_STATUS", "VISION ")
     }
 
+    fn is_alive(&self) -> bool {
+        let Ok(mut guard) = self.child.lock() else {
+            return false;
+        };
+        let Some(child) = guard.as_mut() else {
+            return false;
+        };
+        matches!(child.try_wait(), Ok(None))
+    }
+
     fn close(&self) {
         if let Ok(mut guard) = self.stdin.lock()
             && let Some(mut writer) = guard.take()
@@ -1004,9 +1006,8 @@ impl EngineClient for SubprocessEngine {
             let _ = writer.write_all(b"QUIT\n");
             let _ = writer.flush();
         }
-        if let Ok(mut io) = self.io.lock()
-            && let Some(mut child) = io.child.take()
-        {
+        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = child {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 match child.try_wait() {
@@ -1155,5 +1156,55 @@ mod tests {
         assert_eq!(cfg.parallel_slots(), 3);
         cfg.extra_args = vec!["--parallel".to_string(), "0".to_string()];
         assert_eq!(cfg.parallel_slots(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn subprocess_survives_spawning_thread_exit_and_reports_is_alive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script_path = tmp.path().join("fake-engine.sh");
+        let script = r#"#!/bin/sh
+echo "READY 4096 stop"
+while IFS= read -r line; do
+  case "$line" in
+    MEM_STATS) echo "MEM used_mib=1000 total_mib=18432" ;;
+    SLOT_RESET*) exit 1 ;;
+    QUIT) exit 0 ;;
+    *) echo "ERR unknown" ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let cfg = EngineLaunchConfig::new(
+            script_path.to_string_lossy().into_owned(),
+            tmp.path().join("dummy.strata"),
+        );
+
+        // Spawn on a short-lived OS thread and join it so the spawning task_struct exits;
+        // regression guard against Linux PR_SET_PDEATHSIG killing children on thread reap.
+        let eng = thread::spawn(move || SubprocessEngine::spawn(&cfg, Duration::from_secs(5), None))
+            .join()
+            .unwrap()
+            .expect("spawn fake subprocess engine");
+
+        thread::sleep(Duration::from_millis(30));
+        assert!(eng.is_alive(), "engine child must survive spawning thread exit");
+        let ms = eng.mem_stats().expect("engine must remain responsive");
+        assert_eq!(ms.get("used_mib").map(String::as_str), Some("1000"));
+
+        // Trigger unexpected child exit and verify is_alive() transitions to false.
+        assert!(eng.slot_reset(0).is_err());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while eng.is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!eng.is_alive(), "exited engine child must report is_alive() == false");
+        eng.close();
     }
 }

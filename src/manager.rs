@@ -427,7 +427,11 @@ impl EngineManager {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.state.lock().map(|s| s.engine.is_some()).unwrap_or(false)
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.engine.clone())
+            .is_some_and(|e| e.is_alive())
     }
 
     pub fn check_memory(&self) -> MemoryCheck {
@@ -486,38 +490,39 @@ impl EngineManager {
     pub fn status_payload(&self) -> EngineStatusPayload {
         let now = Instant::now();
         let (
-            loaded,
+            engine_opt,
             loading,
             lease_ids,
             loaded_at,
             load_count,
             unload_count,
             last_reason,
-            grace_remaining,
+            last_zero_leases,
         ) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_expired_leases_locked(&mut st, now);
-            let loaded = st.engine.is_some();
             let loading = st.loading;
             let mut lease_ids: Vec<String> = st.leases.keys().cloned().collect();
             lease_ids.sort();
-            let mut grace_rem = 0.0;
-            if loaded
-                && lease_ids.is_empty()
-                && let Some(t0) = st.last_zero_leases
-            {
-                grace_rem = (self.lease_grace_s - now.duration_since(t0).as_secs_f64()).max(0.0);
-            }
             (
-                loaded,
+                st.engine.clone(),
                 loading,
                 lease_ids,
                 st.loaded_at,
                 st.load_count,
                 st.unload_count,
                 st.last_unload_reason.clone(),
-                grace_rem,
+                st.last_zero_leases,
             )
+        };
+        let loaded = engine_opt.as_ref().is_some_and(|e| e.is_alive());
+        let grace_remaining = if loaded
+            && lease_ids.is_empty()
+            && let Some(t0) = last_zero_leases
+        {
+            (self.lease_grace_s - now.duration_since(t0).as_secs_f64()).max(0.0)
+        } else {
+            0.0
         };
 
         EngineStatusPayload {
@@ -556,10 +561,16 @@ impl EngineManager {
             .clamp(5.0, 3600.0);
         let now = Instant::now();
 
-        // Fast path: engine already loaded, or heartbeat-only renewal (`load == false`).
-        {
+        // Fast path: live engine already loaded, or heartbeat-only renewal (`load == false`).
+        let existing = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_expired_leases_locked(&mut st, now);
+            st.engine.clone()
+        };
+        if let Some(eng) = existing
+            && eng.is_alive()
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.engine.is_some() {
                 st.leases
                     .insert(cid.to_string(), now + Duration::from_secs_f64(ttl));
@@ -567,10 +578,9 @@ impl EngineManager {
                 drop(st);
                 return Ok(self.status_payload());
             }
-            if !load {
-                drop(st);
-                return Ok(self.status_payload());
-            }
+        }
+        if !load {
+            return Ok(self.status_payload());
         }
 
         // Slow path: need to load engine under exec_lock.
@@ -615,6 +625,14 @@ impl EngineManager {
     }
 
     pub fn ensure_loaded(&self, force: bool, reason: &str) -> Result<(), ManagerError> {
+        let existing = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine
+            .clone();
+        if let Some(eng) = existing
+            && eng.is_alive()
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.engine.is_some() {
@@ -628,12 +646,43 @@ impl EngineManager {
 
     /// Caller MUST already hold `self.exec_lock`.
     pub fn ensure_loaded_exec_locked(&self, force: bool, reason: &str) -> Result<(), ManagerError> {
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.engine.is_some() {
-                st.last_activity = Instant::now();
+        let existing = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine
+            .clone();
+        if let Some(eng) = existing {
+            if eng.is_alive() {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_activity = Instant::now();
                 return Ok(());
             }
+            warn!(
+                "Detected dead engine process before '{}' — invalidating hot state and respawning",
+                reason
+            );
+            let hooks = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.engine = None;
+                st.loaded_at = None;
+                st.last_zero_leases = None;
+                st.unload_count += 1;
+                st.last_unload_reason = Some("engine_died".to_string());
+                st.before_unload_hooks.clone()
+            };
+            for hook in hooks {
+                hook();
+            }
+            eng.close();
+            let _ = self.progress_tx.send_replace(LoadProgressSnapshot::default());
+            self.update_metrics(|m| {
+                m.generating = false;
+                m.phase = "idle".to_string();
+                m.live_tps = 0.0;
+            });
         }
 
         if !force {
@@ -963,6 +1012,10 @@ impl EngineClient for EngineManager {
         }
     }
 
+    fn is_alive(&self) -> bool {
+        self.is_loaded()
+    }
+
     fn close(&self) {
         self.shutdown();
     }
@@ -985,6 +1038,18 @@ mod tests {
 
     struct StubMemEngine {
         stats: Result<HashMap<String, String>, EngineError>,
+        alive: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl StubMemEngine {
+        fn new(stats: Result<HashMap<String, String>, EngineError>) -> Self {
+            Self {
+                stats,
+                alive: Arc::new(AtomicBool::new(true)),
+                closed: Arc::new(AtomicBool::new(false)),
+            }
+        }
     }
 
     impl EngineClient for StubMemEngine {
@@ -1035,7 +1100,13 @@ mod tests {
         fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
             Ok(HashMap::new())
         }
-        fn close(&self) {}
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Relaxed)
+        }
+        fn close(&self) {
+            self.alive.store(false, Ordering::Relaxed);
+            self.closed.store(true, Ordering::Relaxed);
+        }
     }
 
     #[test]
@@ -1110,9 +1181,10 @@ mod tests {
                 ram_headroom_mib: 1536,
                 required_ram_mib: 0,
                 engine_factory: Some(Arc::new(|_, _| {
-                    Ok(Arc::new(StubMemEngine {
-                        stats: Ok(HashMap::from([("used_mib".to_string(), "14932".to_string())])),
-                    }) as Arc<dyn EngineClient>)
+                    Ok(Arc::new(StubMemEngine::new(Ok(HashMap::from([(
+                        "used_mib".to_string(),
+                        "14932".to_string(),
+                    )])))) as Arc<dyn EngineClient>)
                 })),
                 meminfo_reader: Some(Arc::new(move || {
                     HashMap::from([
@@ -1156,7 +1228,7 @@ mod tests {
                 EngineManagerOptions {
                     required_ram_mib: 0,
                     engine_factory: Some(Arc::new(move |_, _| {
-                        Ok(Arc::new(StubMemEngine { stats: stats.clone() }) as Arc<dyn EngineClient>)
+                        Ok(Arc::new(StubMemEngine::new(stats.clone())) as Arc<dyn EngineClient>)
                     })),
                     meminfo_reader: Some(Arc::new(|| {
                         HashMap::from([
@@ -1179,9 +1251,10 @@ mod tests {
             EngineManagerOptions {
                 required_ram_mib: 16_000,
                 engine_factory: Some(Arc::new(|_, _| {
-                    Ok(Arc::new(StubMemEngine {
-                        stats: Ok(HashMap::from([("used_mib".to_string(), "14932".to_string())])),
-                    }) as Arc<dyn EngineClient>)
+                    Ok(Arc::new(StubMemEngine::new(Ok(HashMap::from([(
+                        "used_mib".to_string(),
+                        "14932".to_string(),
+                    )])))) as Arc<dyn EngineClient>)
                 })),
                 meminfo_reader: Some(Arc::new(|| {
                     HashMap::from([
@@ -1195,6 +1268,80 @@ mod tests {
         .unwrap();
         mgr.ensure_loaded(false, "override").unwrap();
         assert_eq!(mgr.check_memory().required_mib, 16_000);
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn ensure_loaded_auto_recovers_when_engine_dies_unexpectedly() {
+        struct StubHandle {
+            alive: Arc<AtomicBool>,
+            closed: Arc<AtomicBool>,
+        }
+        let instances: Arc<Mutex<Vec<StubHandle>>> = Arc::new(Mutex::new(Vec::new()));
+        let inst_f = Arc::clone(&instances);
+        let cfg = EngineLaunchConfig::new("qwen4-engine", PathBuf::from("/no/such/m.strata"));
+        let mgr = EngineManager::new(
+            cfg,
+            EngineManagerOptions {
+                required_ram_mib: 15_000,
+                engine_factory: Some(Arc::new(move |_, _| {
+                    let eng = StubMemEngine::new(Ok(HashMap::new()));
+                    inst_f.lock().unwrap().push(StubHandle {
+                        alive: Arc::clone(&eng.alive),
+                        closed: Arc::clone(&eng.closed),
+                    });
+                    Ok(Arc::new(eng) as Arc<dyn EngineClient>)
+                })),
+                meminfo_reader: Some(Arc::new(|| {
+                    HashMap::from([
+                        ("MemTotal".to_string(), 27_698),
+                        ("MemAvailable".to_string(), 20_000),
+                    ])
+                })),
+                ..EngineManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        let hook_calls = Arc::new(AtomicU64::new(0));
+        let hook_c = Arc::clone(&hook_calls);
+        mgr.add_before_unload_hook(Arc::new(move || {
+            hook_c.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // Initial load spawns engine #1
+        mgr.ensure_loaded(false, "turn1").unwrap();
+        assert!(mgr.is_loaded());
+        assert_eq!(instances.lock().unwrap().len(), 1);
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 0);
+
+        // Simulate unexpected child death
+        instances.lock().unwrap()[0]
+            .alive
+            .store(false, Ordering::Relaxed);
+        assert!(!mgr.is_loaded());
+        assert!(!mgr.status_payload().loaded);
+
+        // ensure_loaded detects dead engine, runs before_unload_hooks, closes dead engine, and respawns #2
+        mgr.ensure_loaded(false, "turn2").unwrap();
+        assert!(mgr.is_loaded());
+        assert_eq!(instances.lock().unwrap().len(), 2);
+        assert!(instances.lock().unwrap()[0].closed.load(Ordering::Relaxed));
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+        let st = mgr.status_payload();
+        assert_eq!(st.load_count, 2);
+        assert_eq!(st.unload_count, 1);
+        assert_eq!(st.last_unload_reason.as_deref(), Some("engine_died"));
+
+        // acquire_lease(load=true) also recovers if engine #2 dies
+        instances.lock().unwrap()[1]
+            .alive
+            .store(false, Ordering::Relaxed);
+        let st = mgr.acquire_lease("tui-1", Some(60.0), true, false).unwrap();
+        assert!(st.loaded);
+        assert_eq!(instances.lock().unwrap().len(), 3);
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
+
         mgr.shutdown();
     }
 }
