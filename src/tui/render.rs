@@ -1,11 +1,10 @@
 use std::path::Path;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span, Text};
 use similar::{ChangeTag, TextDiff};
 
 use crate::tools::gate::ApprovalPrompt;
+use crate::tui::style::{Color, Line, Modifier, Span, Style, Text};
 
 const MAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
 const MAX_HIGHLIGHT_LINES: usize = 4_000;
@@ -1618,7 +1617,7 @@ impl<'a> MdRenderer<'a> {
     }
 }
 
-/// Renders Markdown (completed or partially streamed) into styled `ratatui` lines.
+/// Renders Markdown (completed or partially streamed) into styled `Line`s.
 /// Guarantees zero Unicode emoji codepoints and `Color::Reset` background on every span.
 pub fn render_markdown(md: &str, indent: &str) -> Vec<Line<'static>> {
     if md.trim().is_empty() {
@@ -2306,14 +2305,13 @@ rg -n \"needle\" src/ | head -n 5
 
     #[test]
     fn tui_renders_markdown_highlighted_tools_bang_and_edit_modal_with_reset_bg() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-
         use crate::client::{ClientMetrics, ClientToolCall};
         use crate::manager::LoadProgressSnapshot;
         use crate::tui::session::{NoticeLevel, SessionEntry};
+        use crate::tui::term::vterm::VirtualTerminal;
+        use crate::tui::term::{BufferSink, InlineRenderer};
         use crate::tui::ui::{
-            ActiveModal, StreamingView, TranscriptScrollState, UiViewState, render_ui,
+            ActiveModal, ApprovalModalCache, StreamingView, UiViewState, render_inline_frame,
         };
 
         let entries = vec![
@@ -2362,38 +2360,48 @@ rg -n \"needle\" src/ | head -n 5
             active_tool: None,
         };
 
-        let mut term = Terminal::new(TestBackend::new(110, 45)).unwrap();
-        term.draw(|f| {
-            let st = UiViewState {
-                model_id: "qwen4-test",
-                thinking_level: "medium",
-                engine_loaded: true,
-                load_progress: &load_prog,
-                metrics: &metrics,
-                max_ctx: 32768,
-                entries: &entries,
-                streaming: &streaming,
-                show_thinking: true,
-                scroll: TranscriptScrollState::default(),
-                input: "",
-                cursor_chars: 0,
-                input_scroll_row: 0,
-                modal: None,
-                tick: 0,
-            };
-            render_ui(f, &st);
-        })
-        .unwrap();
+        let mut sink = BufferSink::new(110, 45);
+        let mut renderer = InlineRenderer::new();
+        let mut modal_cache = ApprovalModalCache::default();
+        let mut vt = VirtualTerminal::new(110, 45);
 
-        let buf = term.backend().buffer();
-        let flat: String = buf.content.iter().map(|c| c.symbol()).collect();
+        let st = UiViewState {
+            model_id: "qwen4-test",
+            thinking_level: "medium",
+            engine_loaded: true,
+            load_progress: &load_prog,
+            metrics: &metrics,
+            max_ctx: 32768,
+            entries: &entries,
+            streaming: &streaming,
+            show_thinking: true,
+            show_tool_output: false,
+            input: "",
+            cursor_chars: 0,
+            input_scroll_row: 0,
+            modal: None,
+            tick: 0,
+        };
+        render_inline_frame(&mut renderer, &mut sink, &st, "s-md", false, &mut modal_cache)
+            .unwrap();
+        let raw = sink.take_output();
+        assert!(
+            raw.contains("\x1b[38;2;"),
+            "expected RGB syntax-highlighted ANSI codes in rendered TUI"
+        );
+        vt.feed(&raw);
+        assert!(
+            !vt.has_non_default_bg,
+            "expected strictly Reset bg across transcript and streaming view"
+        );
+
+        let flat = vt.full_history().join("\n");
         for ch in flat.chars() {
-            assert!(!is_emoji_codepoint(ch), "emoji found in TUI: U+{:04X}", ch as u32);
-        }
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                assert_eq!(buf[(x, y)].bg, Color::Reset, "non-Reset bg at ({x},{y})");
-            }
+            assert!(
+                !is_emoji_codepoint(ch),
+                "emoji found in TUI: U+{:04X}",
+                ch as u32
+            );
         }
         assert!(flat.contains("Summary"));
         assert!(flat.contains("─── rust ───"));
@@ -2403,12 +2411,6 @@ rg -n \"needle\" src/ | head -n 5
         assert!(flat.contains("+ let a = 2;"));
         assert!(flat.contains("$ git status -sb"));
         assert!(flat.contains("$ ls -la src/"));
-        assert!(
-            buf.content
-                .iter()
-                .any(|c| matches!(c.fg, Color::Rgb(_, _, _))),
-            "expected RGB syntax-highlighted cells in rendered TUI"
-        );
 
         // Also render an edit approval modal and verify diff & RGB syntax colors appear cleanly
         let edit_modal = ActiveModal::ApproveTool {
@@ -2421,37 +2423,41 @@ rg -n \"needle\" src/ | head -n 5
             ),
         };
         let idle_stream = StreamingView::default();
-        term.draw(|f| {
-            let st = UiViewState {
-                model_id: "qwen4-test",
-                thinking_level: "medium",
-                engine_loaded: true,
-                load_progress: &load_prog,
-                metrics: &metrics,
-                max_ctx: 32768,
-                entries: &[],
-                streaming: &idle_stream,
-                show_thinking: true,
-                scroll: TranscriptScrollState::default(),
-                input: "",
-                cursor_chars: 0,
-                input_scroll_row: 0,
-                modal: Some(&edit_modal),
-                tick: 0,
-            };
-            render_ui(f, &st);
-        })
+        let st_modal = UiViewState {
+            model_id: "qwen4-test",
+            thinking_level: "medium",
+            engine_loaded: true,
+            load_progress: &load_prog,
+            metrics: &metrics,
+            max_ctx: 32768,
+            entries: &[],
+            streaming: &idle_stream,
+            show_thinking: true,
+            show_tool_output: false,
+            input: "",
+            cursor_chars: 0,
+            input_scroll_row: 0,
+            modal: Some(&edit_modal),
+            tick: 0,
+        };
+        let mut sink2 = BufferSink::new(110, 45);
+        let mut renderer2 = InlineRenderer::new();
+        let mut vt2 = VirtualTerminal::new(110, 45);
+        render_inline_frame(
+            &mut renderer2,
+            &mut sink2,
+            &st_modal,
+            "s-modal",
+            false,
+            &mut modal_cache,
+        )
         .unwrap();
-        let modal_buf = term.backend().buffer();
-        let modal_flat: String = modal_buf.content.iter().map(|c| c.symbol()).collect();
+        let modal_raw = sink2.take_output();
+        assert!(modal_raw.contains("\x1b[38;2;"));
+        vt2.feed(&modal_raw);
+        let modal_flat = vt2.full_history().join("\n");
         assert!(modal_flat.contains("Approve edit: src/main.rs"));
         assert!(modal_flat.contains("- let x = 1;"));
         assert!(modal_flat.contains("+ let x = 2;"));
-        assert!(
-            modal_buf
-                .content
-                .iter()
-                .any(|c| matches!(c.fg, Color::Rgb(_, _, _)))
-        );
     }
 }

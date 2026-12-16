@@ -10,9 +10,6 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::style::Color;
 use serde_json::{Value, json};
 use chardx::util::TestTempDir as TempDir;
 
@@ -42,7 +39,12 @@ use chardx::tools::sandbox::{
 use chardx::tools::{SessionToolEnv, execute_tool};
 use chardx::tui::session::{NoticeLevel, SessionEntry, SessionState};
 use chardx::tui::session_store::{list_sessions, load_session, save_session};
-use chardx::tui::ui::{ActiveModal, StreamingView, TranscriptScrollState, UiViewState, render_ui};
+use chardx::tui::term::{
+    BufferSink, CLEAR_ALL_SCROLLBACK_HOME, InlineRenderer, SYNC_END, SYNC_START,
+};
+use chardx::tui::ui::{
+    ActiveModal, ApprovalModalCache, StreamingView, UiViewState, render_inline_frame,
+};
 use chardx::tui::{HELP_TEXT, run_headless_print};
 
 #[derive(Debug, Clone)]
@@ -1047,8 +1049,65 @@ fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
     store.close();
 }
 
-fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
-    (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+fn strip_ansi_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn has_non_default_bg_sgr(ansi: &str) -> bool {
+    let bytes = ansi.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i + 2 < n {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < n && !(0x40..=0x7E).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'm' {
+                let params = &ansi[i + 2..j];
+                let codes: Vec<u16> = params
+                    .split(';')
+                    .filter_map(|p| p.parse::<u16>().ok())
+                    .collect();
+                let mut k = 0;
+                while k < codes.len() {
+                    match codes[k] {
+                        40..=47 | 100..=107 => return true,
+                        48 => return true,
+                        38 => {
+                            if codes.get(k + 1) == Some(&5) {
+                                k += 2;
+                            } else if codes.get(k + 1) == Some(&2) {
+                                k += 4;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_emoji_codepoint(c: char) -> bool {
@@ -1082,7 +1141,7 @@ fn base_view<'a>(
         entries: &[],
         streaming,
         show_thinking: true,
-        scroll: TranscriptScrollState::default(),
+        show_tool_output: false,
         input: "",
         cursor_chars: 0,
         input_scroll_row: 0,
@@ -1092,7 +1151,7 @@ fn base_view<'a>(
 }
 
 #[test]
-fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
+fn tui_renders_inline_status_bar_loading_tps_and_modals_across_widths() {
     let load_prog = LoadProgressSnapshot {
         state: "loading".into(),
         stage: "experts".into(),
@@ -1126,41 +1185,44 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
     };
     let idle_stream = StreamingView::default();
 
-    // 1. Narrow (80 cols) and wide (140 cols): context bar + TPS in top row, loading bar below, zero clutter.
+    // 1. Narrow (80 cols) and wide (140 cols): compact bottom status bar + loading progress + TPS
     for width in [80u16, 140u16] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
-        terminal
-            .draw(|f| {
-                let mut st = base_view(&load_prog, &metrics, &streaming);
-                st.engine_loaded = false;
-                st.tick = 5;
-                render_ui(f, &st);
-            })
+        let mut sink = BufferSink::new(width, 30);
+        let mut renderer = InlineRenderer::new();
+        let mut cache = ApprovalModalCache::default();
+        let mut st = base_view(&load_prog, &metrics, &streaming);
+        st.engine_loaded = false;
+        st.tick = 5;
+        let out = render_inline_frame(&mut renderer, &mut sink, &st, "s-load", false, &mut cache)
             .unwrap();
-        let buf = terminal.backend().buffer();
-        let top_row = buffer_row_text(buf, 0);
-        let think_pos = top_row
-            .find("think:medium")
-            .unwrap_or_else(|| panic!("missing think:medium in top row at w={width}: {top_row:?}"));
-        let ctx_pos = top_row
-            .find("ctx 4.2k/32.8k (13%)")
-            .unwrap_or_else(|| panic!("missing top ctx gauge at w={width}: {top_row:?}"));
-        let tps_pos = top_row
-            .find("36.8 tok/s")
-            .unwrap_or_else(|| panic!("missing top TPS at w={width}: {top_row:?}"));
-        assert!(think_pos < ctx_pos && ctx_pos < tps_pos);
+        assert!(out.viewport_height <= 29);
+        let raw = sink.take_output();
+        assert!(raw.starts_with(SYNC_START) && raw.ends_with(SYNC_END));
+        // Never emit AlternateScreen or mouse capture sequences
+        assert!(!raw.contains("\x1b[?1049h"));
+        assert!(!raw.contains("\x1b[?1000h"));
 
-        let full_text: String = buf.content.iter().map(|c| c.symbol()).collect();
-        assert!(full_text.contains("Loading Qwen4 [experts]"));
-        let bottom_rows: String = (24..30).map(|y| buffer_row_text(buf, y)).collect();
-        assert!(!bottom_rows.contains("ctx "));
-        for forbidden in ["Enter:send", "Esc:abort", "Ctrl+T:think", "lease:on", "lease:off"] {
-            assert!(!full_text.contains(forbidden));
+        let plain = strip_ansi_plain(&raw);
+        let status_row = plain.lines().last().unwrap_or("");
+        assert!(
+            status_row.contains("ctx 4.2k/32.8k (13%)") || status_row.contains("ctx 13%"),
+            "missing ctx usage in status row at w={width}: {status_row:?}"
+        );
+        assert!(
+            status_row.contains("36.8 tok/s"),
+            "missing TPS in status row at w={width}: {status_row:?}"
+        );
+        assert!(
+            plain.contains("Loading Qwen4 [experts]"),
+            "missing loading bar at w={width}: {plain:?}"
+        );
+        if width >= 140 {
+            assert!(status_row.contains("Ctrl+T think"));
+            assert!(status_row.contains("Ctrl+O tools"));
         }
     }
 
     // 2. Low-RAM modal when unloaded (both model load and Vision encoder variants)
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     let low_ram = ActiveModal::LowRam {
         check: MemoryCheck {
             mem_total_mib: 27699,
@@ -1175,18 +1237,16 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
         for_vision: false,
         selected: 0,
     };
-    terminal
-        .draw(|f| {
-            let mut st = base_view(&idle_prog, &metrics, &idle_stream);
-            st.engine_loaded = false;
-            st.modal = Some(&low_ram);
-            render_ui(f, &st);
-        })
-        .unwrap();
-    let buf_ram = terminal.backend().buffer();
-    let ram_text: String = buf_ram.content.iter().map(|c| c.symbol()).collect();
-    assert!(!ram_text.contains("Model Weight Loading"));
-    assert!(buffer_row_text(buf_ram, 0).contains("unloaded"));
+    let mut sink = BufferSink::new(100, 30);
+    let mut renderer = InlineRenderer::new();
+    let mut cache = ApprovalModalCache::default();
+    let mut st = base_view(&idle_prog, &metrics, &idle_stream);
+    st.engine_loaded = false;
+    st.modal = Some(&low_ram);
+    render_inline_frame(&mut renderer, &mut sink, &st, "s-ram", false, &mut cache).unwrap();
+    let ram_text = strip_ansi_plain(&sink.take_output());
+    assert!(!ram_text.contains("Loading Qwen4 ["));
+    assert!(ram_text.contains("unloaded"));
     assert!(ram_text.contains("Load anyway (ignore RAM check)"));
 
     let vision_low_ram = ActiveModal::LowRam {
@@ -1203,20 +1263,10 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
         for_vision: true,
         selected: 1,
     };
-    terminal
-        .draw(|f| {
-            let mut st = base_view(&idle_prog, &metrics, &idle_stream);
-            st.modal = Some(&vision_low_ram);
-            render_ui(f, &st);
-        })
-        .unwrap();
-    let vis_text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    st.engine_loaded = true;
+    st.modal = Some(&vision_low_ram);
+    render_inline_frame(&mut renderer, &mut sink, &st, "s-ram", false, &mut cache).unwrap();
+    let vis_text = strip_ansi_plain(&sink.take_output());
     assert!(vis_text.contains("Insufficient RAM to load Vision encoder"));
     assert!(vis_text.contains("Load Vision anyway"));
 
@@ -1224,20 +1274,9 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
     let approve = ActiveModal::ApproveTool {
         prompt: describe_tool_call("bash", &json!({ "command": "cargo test" })),
     };
-    terminal
-        .draw(|f| {
-            let mut st = base_view(&idle_prog, &metrics, &idle_stream);
-            st.modal = Some(&approve);
-            render_ui(f, &st);
-        })
-        .unwrap();
-    let app_text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    st.modal = Some(&approve);
+    render_inline_frame(&mut renderer, &mut sink, &st, "s-ram", false, &mut cache).unwrap();
+    let app_text = strip_ansi_plain(&sink.take_output());
     assert!(app_text.contains("Approve bash command"));
     assert!(app_text.contains("$ cargo test"));
 }
@@ -1251,29 +1290,20 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
     };
     let idle_stream = StreamingView::default();
 
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    terminal
-        .draw(|f| {
-            render_ui(f, &base_view(&idle_prog, &idle_metrics, &idle_stream));
-        })
-        .unwrap();
-    let startup_buf = terminal.backend().buffer();
-    let startup_top_row = buffer_row_text(startup_buf, 0);
-    assert!(startup_top_row.contains("ctx 0/32.8k (0%)"));
+    let mut sink = BufferSink::new(120, 30);
+    let mut renderer = InlineRenderer::new();
+    let mut cache = ApprovalModalCache::default();
+    let st0 = base_view(&idle_prog, &idle_metrics, &idle_stream);
+    render_inline_frame(&mut renderer, &mut sink, &st0, "s-start", false, &mut cache).unwrap();
+    let startup_raw = sink.take_output();
+    assert!(
+        !has_non_default_bg_sgr(&startup_raw),
+        "startup emitted non-Reset background SGR: {startup_raw:?}"
+    );
+    let startup_plain = strip_ansi_plain(&startup_raw);
+    assert!(startup_plain.contains("ctx 0/32.8k (0%)"));
     for shade in ['░', '▒', '▓'] {
-        assert!(!startup_top_row.contains(shade));
-    }
-    for y in 0..startup_buf.area.height {
-        for x in 0..startup_buf.area.width {
-            let cell = &startup_buf[(x, y)];
-            assert_eq!(
-                cell.bg,
-                Color::Reset,
-                "startup cell ({x},{y}) {:?} has non-Reset bg {:?}",
-                cell.symbol(),
-                cell.bg
-            );
-        }
+        assert!(!startup_plain.contains(shade));
     }
 
     let entries = vec![
@@ -1319,23 +1349,13 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
         text: String::new(),
         active_tool: Some("bash".into()),
     };
-    let mut tall_term = Terminal::new(TestBackend::new(110, 60)).unwrap();
-    tall_term
-        .draw(|f| {
-            let mut st = base_view(&idle_prog, &idle_metrics, &tool_stream);
-            st.entries = &entries;
-            st.tick = 2;
-            render_ui(f, &st);
-        })
-        .unwrap();
-
-    let rendered: String = tall_term
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let mut st = base_view(&idle_prog, &idle_metrics, &tool_stream);
+    st.entries = &entries;
+    st.tick = 2;
+    render_inline_frame(&mut renderer, &mut sink, &st, "s-start", false, &mut cache).unwrap();
+    let raw = sink.take_output();
+    assert!(!has_non_default_bg_sgr(&raw));
+    let rendered = strip_ansi_plain(&raw);
     for ch in rendered.chars() {
         assert!(
             !is_emoji_codepoint(ch),
@@ -1351,6 +1371,8 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
         "$ running bash",
         "Keybindings:",
         "Shift+Enter / Alt+Enter",
+        "Ctrl+T",
+        "Ctrl+O",
         "/compact",
         "!<cmd>",
     ] {
@@ -1359,6 +1381,15 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
             "missing expected rendered text {expected:?}"
         );
     }
+
+    // Inline Ctrl+T toggle emits synchronized clear + scrollback re-render
+    st.show_thinking = false;
+    render_inline_frame(&mut renderer, &mut sink, &st, "s-start", false, &mut cache).unwrap();
+    let toggled = sink.take_output();
+    assert!(toggled.starts_with(SYNC_START) && toggled.ends_with(SYNC_END));
+    assert!(toggled.contains(CLEAR_ALL_SCROLLBACK_HOME));
+    let toggled_plain = strip_ansi_plain(&toggled);
+    assert!(toggled_plain.contains("Thinking (1 line) · Ctrl+T"));
 }
 
 // ---------------------------------------------------------------------------

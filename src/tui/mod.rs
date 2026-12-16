@@ -1,6 +1,8 @@
 pub mod render;
 pub mod session;
 pub mod session_store;
+pub mod style;
+pub mod term;
 pub mod ui;
 
 use std::collections::VecDeque;
@@ -11,18 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::cursor::MoveTo;
-use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyModifiers,
-};
-use crossterm::execute;
-use crossterm::style::{Attribute as CAttribute, ResetColor, SetAttribute};
-use crossterm::terminal::{
-    Clear as TermClear, ClearType as TermClearType, EnterAlternateScreen, LeaveAlternateScreen,
-    disable_raw_mode, enable_raw_mode,
-};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::Value;
 
 use crate::client::{
@@ -44,21 +35,23 @@ use crate::tui::session_store::{
     has_persistable_entries, list_sessions, load_session, now_unix_secs, save_session_opts,
     short_session_id,
 };
+use crate::tui::term::{InlineRenderer, InlineTerminalGuard, StdoutSink};
 use crate::tui::ui::{
-    ActiveModal, StreamingView, TranscriptRenderCache, TranscriptScrollState, UiRenderOutcome,
-    UiViewState, layout_input, move_cursor_row, render_ui_cached,
+    ActiveModal, ApprovalModalCache, StreamingView, UiRenderOutcome, UiViewState, layout_input,
+    move_cursor_row, render_inline_frame,
 };
 
 pub const HELP_TEXT: &str = "\
 Keybindings:
   Enter                    Send prompt
   Shift+Enter / Alt+Enter  Insert newline
-  Ctrl+T                   Toggle thinking block display
+  Up / Down                Move cursor in multiline input or browse prompt history
+  Ctrl+T                   Toggle thinking traces (inline scrollback re-render)
+  Ctrl+O                   Toggle tool outputs (inline scrollback re-render)
   Esc                      Abort active generation / close modal
   Ctrl+C                   Abort generation, clear input, or quit
   Ctrl+U                   Clear prompt input
   Ctrl+D                   Release lease and exit
-  PgUp / PgDn / Up / Down  Scroll transcript
 
 Slash commands:
   /help                    Show this help (keybindings & commands)
@@ -66,7 +59,7 @@ Slash commands:
   /unload                  Unload Qwen4 weights immediately to free RAM
   /compact [focus]         Compact conversation history into a summary checkpoint
   /thinking [level]        Set reasoning level (off|minimal|low|medium|high|xhigh)
-  /new                     Start a new session (clears history & previous_response_id)
+  /new | /clear            Start a new session and clear scrollback
   /resume [id]             List or resume a saved session for this directory
   /session                 Show session, engine, and context stats
   /tools                   Show active tools
@@ -551,10 +544,14 @@ struct TuiRuntime {
     save_gen: Arc<AtomicU64>,
     saved_gen: Arc<AtomicU64>,
     save_lock: Arc<Mutex<()>>,
-    render_cache: TranscriptRenderCache,
+    modal_cache: ApprovalModalCache,
+    force_full_rebuild: bool,
 
     show_thinking: bool,
-    scroll: TranscriptScrollState,
+    show_tool_output: bool,
+    prompt_history: Vec<String>,
+    history_idx: Option<usize>,
+    history_draft: String,
     input: String,
     cursor_chars: usize,
     input_scroll_row: usize,
@@ -658,9 +655,13 @@ impl TuiRuntime {
             save_gen: Arc::new(AtomicU64::new(0)),
             saved_gen: Arc::new(AtomicU64::new(0)),
             save_lock: Arc::new(Mutex::new(())),
-            render_cache: TranscriptRenderCache::default(),
+            modal_cache: ApprovalModalCache::default(),
+            force_full_rebuild: false,
             show_thinking: true,
-            scroll: TranscriptScrollState::default(),
+            show_tool_output: false,
+            prompt_history: Vec::new(),
+            history_idx: None,
+            history_draft: String::new(),
             input: String::new(),
             cursor_chars: 0,
             input_scroll_row: 0,
@@ -758,7 +759,6 @@ impl TuiRuntime {
     }
 
     fn apply_render_outcome(&mut self, out: UiRenderOutcome) {
-        self.scroll.sync_from_render(&out);
         self.input_scroll_row = out.input_scroll_row;
         self.last_input_inner_w = out.input_inner_w;
     }
@@ -768,7 +768,6 @@ impl TuiRuntime {
             text: msg.into(),
             level,
         });
-        self.scroll.pin_to_bottom();
     }
 
     fn trigger_lease_acquire(&mut self, force: bool, from_command: bool) {
@@ -1066,14 +1065,31 @@ impl TuiRuntime {
         self.start_model_turn();
     }
 
+    fn push_prompt_history(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().map(String::as_str) != Some(text) {
+            self.prompt_history.push(text.to_string());
+            if self.prompt_history.len() > 200 {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.history_idx = None;
+        self.history_draft.clear();
+    }
+
     fn handle_submit(&mut self) {
         let text = self.input.trim().to_string();
         self.input.clear();
         self.cursor_chars = 0;
         self.input_scroll_row = 0;
+        self.history_idx = None;
+        self.history_draft.clear();
         if text.is_empty() {
             return;
         }
+        self.push_prompt_history(&text);
         if self.streaming.active || self.tool_running {
             self.notice(
                 NoticeLevel::Warning,
@@ -1084,12 +1100,10 @@ impl TuiRuntime {
 
         // Handle !!cmd (excluded from context) and !cmd (included in context)
         if let Some(cmd) = text.strip_prefix("!!") {
-            self.scroll.pin_to_bottom();
             self.run_bang(cmd.trim().to_string(), false);
             return;
         }
         if let Some(cmd) = text.strip_prefix('!') {
-            self.scroll.pin_to_bottom();
             self.run_bang(cmd.trim().to_string(), true);
             return;
         }
@@ -1102,7 +1116,6 @@ impl TuiRuntime {
 
         self.session.entries.push(SessionEntry::User { text });
         self.session_dirty = true;
-        self.scroll.pin_to_bottom();
         self.start_model_turn();
     }
 
@@ -1166,17 +1179,23 @@ impl TuiRuntime {
                         let _ = tx.send(AppEvent::UnloadFinished(res));
                     });
             }
-            "new" => {
+            "new" | "clear" => {
                 self.persist_session_sync(false);
                 self.session.reset();
                 self.session_dirty = false;
                 self.unsynced_writes = false;
-                self.render_cache.clear();
+                self.modal_cache.clear();
+                self.force_full_rebuild = true;
                 self.created_at = now_unix_secs();
                 self.metrics.used_tokens = 0;
                 self.metrics.cached_tokens = 0;
                 self.metrics.output_tokens = 0;
-                self.notice(NoticeLevel::Info, "New session started.");
+                let msg = if cmd == "clear" {
+                    "Session cleared."
+                } else {
+                    "New session started."
+                };
+                self.notice(NoticeLevel::Info, msg);
                 self.trigger_prefix_warmup();
             }
             "resume" => {
@@ -1433,7 +1452,8 @@ impl TuiRuntime {
         );
         self.session_dirty = false;
         self.unsynced_writes = false;
-        self.render_cache.clear();
+        self.modal_cache.clear();
+        self.force_full_rebuild = true;
         self.created_at = created;
         self.metrics.used_tokens = 0;
         self.metrics.cached_tokens = 0;
@@ -1450,6 +1470,10 @@ impl TuiRuntime {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+
         // Modal intercepts all keys
         if let Some(modal) = self.modal.clone() {
             match modal {
@@ -1562,6 +1586,7 @@ impl TuiRuntime {
                         self.input.clear();
                         self.cursor_chars = 0;
                         self.input_scroll_row = 0;
+                        self.history_idx = None;
                     } else {
                         self.should_quit = true;
                     }
@@ -1575,10 +1600,15 @@ impl TuiRuntime {
                     self.show_thinking = !self.show_thinking;
                     return;
                 }
+                KeyCode::Char('o') => {
+                    self.show_tool_output = !self.show_tool_output;
+                    return;
+                }
                 KeyCode::Char('u') => {
                     self.input.clear();
                     self.cursor_chars = 0;
                     self.input_scroll_row = 0;
+                    self.history_idx = None;
                     return;
                 }
                 _ => {}
@@ -1593,11 +1623,8 @@ impl TuiRuntime {
                     ab.cancel();
                 }
             }
-            KeyCode::PageUp => {
-                self.scroll.page_up();
-            }
-            KeyCode::PageDown => {
-                self.scroll.page_down();
+            KeyCode::PageUp | KeyCode::PageDown => {
+                // Terminal emulator natively owns scrollback in normal buffer mode.
             }
             KeyCode::Up => {
                 if !self.input.is_empty() {
@@ -1610,7 +1637,20 @@ impl TuiRuntime {
                         return;
                     }
                 }
-                self.scroll.scroll_up(2);
+                if !self.prompt_history.is_empty() {
+                    let next_idx = match self.history_idx {
+                        None => {
+                            self.history_draft = self.input.clone();
+                            self.prompt_history.len() - 1
+                        }
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    self.history_idx = Some(next_idx);
+                    self.input = self.prompt_history[next_idx].clone();
+                    self.cursor_chars = self.input.chars().count();
+                    self.input_scroll_row = 0;
+                }
             }
             KeyCode::Down => {
                 if !self.input.is_empty() {
@@ -1623,7 +1663,18 @@ impl TuiRuntime {
                         return;
                     }
                 }
-                self.scroll.scroll_down(2);
+                if let Some(i) = self.history_idx {
+                    if i + 1 < self.prompt_history.len() {
+                        let next_idx = i + 1;
+                        self.history_idx = Some(next_idx);
+                        self.input = self.prompt_history[next_idx].clone();
+                    } else {
+                        self.history_idx = None;
+                        self.input = std::mem::take(&mut self.history_draft);
+                    }
+                    self.cursor_chars = self.input.chars().count();
+                    self.input_scroll_row = 0;
+                }
             }
             KeyCode::Enter => {
                 if key.modifiers.contains(KeyModifiers::SHIFT)
@@ -1637,6 +1688,7 @@ impl TuiRuntime {
                         .unwrap_or(self.input.len());
                     self.input.insert(byte_idx, '\n');
                     self.cursor_chars += 1;
+                    self.history_idx = None;
                 } else {
                     self.handle_submit();
                 }
@@ -1656,12 +1708,14 @@ impl TuiRuntime {
                     if let Some((byte_idx, _)) = self.input.char_indices().nth(target) {
                         self.input.remove(byte_idx);
                         self.cursor_chars -= 1;
+                        self.history_idx = None;
                     }
                 }
             }
             KeyCode::Delete => {
                 if let Some((byte_idx, _)) = self.input.char_indices().nth(self.cursor_chars) {
                     self.input.remove(byte_idx);
+                    self.history_idx = None;
                 }
             }
             KeyCode::Char(c) => {
@@ -1676,6 +1730,7 @@ impl TuiRuntime {
                     .unwrap_or(self.input.len());
                 self.input.insert(byte_idx, c);
                 self.cursor_chars += 1;
+                self.history_idx = None;
             }
             _ => {}
         }
@@ -1700,6 +1755,7 @@ impl TuiRuntime {
             .unwrap_or(self.input.len());
         self.input.insert_str(byte_idx, &clean);
         self.cursor_chars += clean.chars().count();
+        self.history_idx = None;
     }
 
     fn handle_app_event(&mut self, ev: AppEvent) -> bool {
@@ -2268,36 +2324,10 @@ pub fn run_tui_with_session(
     // Eagerly acquire lease on session start (renders progress bar smoothly!)
     rt.trigger_lease_acquire(false, false);
 
-    // Setup terminal (with panic hook restoring cooked mode cleanly)
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            ResetColor,
-            LeaveAlternateScreen
-        );
-        prev_hook(info);
-    }));
-    enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        SetAttribute(CAttribute::Reset),
-        ResetColor,
-        TermClear(TermClearType::All),
-        MoveTo(0, 0),
-    )
-    .map_err(|e| format!("Failed to enter alternate screen: {e}"))?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal =
-        Terminal::new(backend).map_err(|e| format!("Failed to init terminal: {e}"))?;
-    terminal
-        .clear()
-        .map_err(|e| format!("Failed to clear terminal: {e}"))?;
+    // Setup normal-buffer inline terminal (raw mode + bracketed paste + panic hook restoration)
+    let mut term_guard = InlineTerminalGuard::enter()?;
+    let mut sink = StdoutSink::new();
+    let mut renderer = InlineRenderer::new();
 
     // Dedicated blocking terminal input reader thread (0 idle wakeups)
     let term_stop = Arc::new(AtomicBool::new(false));
@@ -2351,6 +2381,7 @@ pub fn run_tui_with_session(
         .unwrap_or_else(Instant::now);
 
     let handle_event = |rt: &mut TuiRuntime,
+                            sink: &mut StdoutSink,
                             ev: AppEvent,
                             dirty_draw: &mut bool,
                             deferred_deadline: &mut Option<Instant>,
@@ -2364,7 +2395,8 @@ pub fn run_tui_with_session(
                 rt.handle_paste(&data);
                 *dirty_draw = true;
             }
-            AppEvent::Terminal(Event::Resize(_, _)) => {
+            AppEvent::Terminal(Event::Resize(cols, rows)) => {
+                sink.set_size(cols, rows);
                 *dirty_draw = true;
             }
             AppEvent::Terminal(_) => {}
@@ -2391,34 +2423,33 @@ pub fn run_tui_with_session(
             }
 
             if dirty_draw {
-                let mut outcome = UiRenderOutcome::default();
-                terminal
-                    .draw(|f| {
-                        let view = UiViewState {
-                            model_id: &rt.session.model_id,
-                            thinking_level: &rt.session.thinking_level,
-                            engine_loaded: rt.engine_loaded,
-                            load_progress: &rt.load_progress,
-                            metrics: &rt.metrics,
-                            max_ctx: rt.session.context_window,
-                            entries: &rt.session.entries,
-                            streaming: &rt.streaming,
-                            show_thinking: rt.show_thinking,
-                            scroll: rt.scroll,
-                            input: &rt.input,
-                            cursor_chars: rt.cursor_chars,
-                            input_scroll_row: rt.input_scroll_row,
-                            modal: rt.modal.as_ref(),
-                            tick: rt.tick,
-                        };
-                        outcome = render_ui_cached(
-                            f,
-                            &view,
-                            &rt.session.session_id,
-                            &mut rt.render_cache,
-                        );
-                    })
-                    .map_err(|e| format!("Terminal draw error: {e}"))?;
+                let force_rebuild = std::mem::take(&mut rt.force_full_rebuild);
+                let view = UiViewState {
+                    model_id: &rt.session.model_id,
+                    thinking_level: &rt.session.thinking_level,
+                    engine_loaded: rt.engine_loaded,
+                    load_progress: &rt.load_progress,
+                    metrics: &rt.metrics,
+                    max_ctx: rt.session.context_window,
+                    entries: &rt.session.entries,
+                    streaming: &rt.streaming,
+                    show_thinking: rt.show_thinking,
+                    show_tool_output: rt.show_tool_output,
+                    input: &rt.input,
+                    cursor_chars: rt.cursor_chars,
+                    input_scroll_row: rt.input_scroll_row,
+                    modal: rt.modal.as_ref(),
+                    tick: rt.tick,
+                };
+                let outcome = render_inline_frame(
+                    &mut renderer,
+                    &mut sink,
+                    &view,
+                    &rt.session.session_id,
+                    force_rebuild,
+                    &mut rt.modal_cache,
+                )
+                .map_err(|e| format!("Terminal draw error: {e}"))?;
                 rt.apply_render_outcome(outcome);
                 dirty_draw = false;
                 deferred_deadline = None;
@@ -2463,6 +2494,7 @@ pub fn run_tui_with_session(
             if let Some(first_ev) = received {
                 handle_event(
                     &mut rt,
+                    &mut sink,
                     first_ev,
                     &mut dirty_draw,
                     &mut deferred_deadline,
@@ -2475,6 +2507,7 @@ pub fn run_tui_with_session(
                     match app_rx.try_recv() {
                         Ok(next_ev) => handle_event(
                             &mut rt,
+                            &mut sink,
                             next_ev,
                             &mut dirty_draw,
                             &mut deferred_deadline,
@@ -2523,20 +2556,14 @@ pub fn run_tui_with_session(
     })();
 
     // Persist any unsaved session state on exit (with fsync), abort any active turn/tool,
-    // and restore terminal + release lease.
+    // park cursor cleanly below live viewport, restore terminal, and release lease.
     if let Some(ab) = rt.active_abort.take() {
         ab.cancel();
     }
     term_stop.store(true, Ordering::Release);
     rt.persist_session_sync(true);
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        ResetColor,
-        LeaveAlternateScreen
-    );
-    let _ = terminal.show_cursor();
+    let _ = renderer.finish(&mut sink);
+    term_guard.restore();
 
     prog_handle.stop();
     if rt.lease_held && lease_enabled() {
@@ -2593,15 +2620,16 @@ mod tests {
                     "Shift+Enter",
                     "Alt+Enter",
                     "Ctrl+T",
+                    "Ctrl+O",
                     "Esc",
                     "Ctrl+C",
-                    "PgUp / PgDn",
                     "/help",
                     "/load",
                     "/unload",
                     "/compact",
                     "/thinking",
                     "/new",
+                    "/clear",
                     "/resume",
                     "/session",
                     "!<cmd>",
@@ -2718,20 +2746,39 @@ mod tests {
         rt.input = "hello world\nsecond  line!".into();
         rt.cursor_chars = rt.input.chars().count();
 
-        // Up moves cursor between visual rows inside multi-line input before scrolling transcript.
+        // Up moves cursor between visual rows inside multi-line input before browsing history.
         let before_cursor = rt.cursor_chars;
         rt.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert!(rt.cursor_chars < before_cursor);
-        assert!(rt.scroll.pinned_to_bottom);
 
-        // On single-line/empty input, Up scrolls transcript.
-        rt.input.clear();
-        rt.cursor_chars = 0;
-        rt.scroll.last_total_rows = 50;
-        rt.scroll.last_viewport_h = 20;
+        // Prompt history via Up/Down + Ctrl+T / Ctrl+O inline toggles + /clear rebuild flag.
+        rt.input = "/help".into();
+        rt.cursor_chars = rt.input.chars().count();
+        rt.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        rt.input = "/tools".into();
+        rt.cursor_chars = rt.input.chars().count();
+        rt.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(rt.input.is_empty());
+
         rt.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert!(!rt.scroll.pinned_to_bottom);
-        assert_eq!(rt.scroll.offset_from_bottom, 2);
+        assert_eq!(rt.input, "/tools");
+        rt.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(rt.input, "/help");
+        rt.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(rt.input, "/tools");
+        rt.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(rt.input, "");
+
+        assert!(rt.show_thinking);
+        assert!(!rt.show_tool_output);
+        rt.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        rt.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!rt.show_thinking);
+        assert!(rt.show_tool_output);
+
+        rt.force_full_rebuild = false;
+        rt.handle_slash_command("clear");
+        assert!(rt.force_full_rebuild);
 
         // TurnStreamFailed clears stale reasoning/text so subsequent actions cannot leak them.
         rt.streaming = StreamingView {

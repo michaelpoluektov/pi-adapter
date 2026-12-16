@@ -235,18 +235,18 @@ fn is_forbidden_tui_char(c: char) -> bool {
 }
 
 /// Fast check for whether `s` contains ANSI escapes, CR, tabs, or control characters
-/// that could desynchronize terminal cursor tracking in `ratatui`.
+/// that could desynchronize inline ANSI terminal cursor tracking.
 pub fn needs_tui_sanitize(s: &str) -> bool {
     s.chars().any(is_forbidden_tui_char)
 }
 
 /// Sanitize arbitrary text (bash stdout/stderr, tool output, model output, pasted text) for safe
-/// rendering into `ratatui`'s `Buffer`:
+/// inline ANSI terminal rendering:
 /// - Strips ANSI CSI (`\x1b[...`), OSC (`\x1b]...BEL/ST`), DCS/SOS/PM/APC, 3-byte charset, and
 ///   2-byte ESC sequences.
 /// - Normalizes `\r\n` to `\n` and applies carriage-return overwrite semantics for bare `\r`
 ///   progress lines (retaining the last non-empty `\r`-delimited segment per line).
-/// - Expands `\t` to 4-column tab stops using ASCII spaces so `Buffer` never stores raw `0x09`.
+/// - Expands `\t` to 4-column tab stops using ASCII spaces so rendered rows never emit raw `0x09`.
 /// - Drops all remaining C0/C1/DEL control characters (except `\n`) and Unicode annotation controls.
 ///
 /// Postcondition: every char `c` in the returned string satisfies `c == '\n' || !c.is_control()`.
