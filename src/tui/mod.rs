@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::cursor::MoveTo;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::style::{Attribute as CAttribute, ResetColor, SetAttribute};
 use crossterm::terminal::{
@@ -41,7 +44,10 @@ use crate::tui::session_store::{
     has_persistable_entries, list_sessions, load_session, now_unix_secs, save_session,
     short_session_id,
 };
-use crate::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
+use crate::tui::ui::{
+    ActiveModal, StreamingView, TranscriptScrollState, UiRenderOutcome, UiViewState, layout_input,
+    move_cursor_row, render_ui,
+};
 
 pub const HELP_TEXT: &str = "\
 Keybindings:
@@ -325,9 +331,11 @@ struct TuiRuntime {
     pending_approval_reply: Option<oneshot::Sender<bool>>,
 
     show_thinking: bool,
-    scroll_from_bottom: u16,
+    scroll: TranscriptScrollState,
     input: String,
     cursor_chars: usize,
+    input_scroll_row: usize,
+    last_input_inner_w: usize,
     modal: Option<ActiveModal>,
     tick: u64,
     should_quit: bool,
@@ -419,9 +427,11 @@ impl TuiRuntime {
             tool_running: false,
             pending_approval_reply: None,
             show_thinking: true,
-            scroll_from_bottom: 0,
+            scroll: TranscriptScrollState::default(),
             input: String::new(),
             cursor_chars: 0,
+            input_scroll_row: 0,
+            last_input_inner_w: 80,
             modal: None,
             tick: 0,
             should_quit: false,
@@ -455,12 +465,18 @@ impl TuiRuntime {
         });
     }
 
+    fn apply_render_outcome(&mut self, out: UiRenderOutcome) {
+        self.scroll.sync_from_render(&out);
+        self.input_scroll_row = out.input_scroll_row;
+        self.last_input_inner_w = out.input_inner_w;
+    }
+
     fn notice(&mut self, level: NoticeLevel, msg: impl Into<String>) {
         self.session.entries.push(SessionEntry::Notice {
             text: msg.into(),
             level,
         });
-        self.scroll_from_bottom = 0;
+        self.scroll.pin_to_bottom();
     }
 
     fn trigger_lease_acquire(&mut self, force: bool, from_command: bool) {
@@ -514,7 +530,6 @@ impl TuiRuntime {
         self.cur_resp_id = None;
         self.cur_tool_calls.clear();
         self.cur_stop_reason = "completed".to_string();
-        self.scroll_from_bottom = 0;
 
         let abort = Arc::new(AtomicBool::new(false));
         self.active_abort = Some(Arc::clone(&abort));
@@ -579,8 +594,12 @@ impl TuiRuntime {
         };
 
         self.tool_running = true;
-        self.streaming.active = true;
-        self.streaming.active_tool = Some(tc.name.clone());
+        self.streaming = StreamingView {
+            active: true,
+            reasoning: String::new(),
+            text: String::new(),
+            active_tool: Some(tc.name.clone()),
+        };
 
         let cwd = self.cwd.clone();
         let allow_unconfirmed = self.args.allow_unconfirmed_writes;
@@ -631,6 +650,7 @@ impl TuiRuntime {
         let text = self.input.trim().to_string();
         self.input.clear();
         self.cursor_chars = 0;
+        self.input_scroll_row = 0;
         if text.is_empty() {
             return;
         }
@@ -644,10 +664,12 @@ impl TuiRuntime {
 
         // Handle !!cmd (excluded from context) and !cmd (included in context)
         if let Some(cmd) = text.strip_prefix("!!") {
+            self.scroll.pin_to_bottom();
             self.run_bang(cmd.trim().to_string(), false);
             return;
         }
         if let Some(cmd) = text.strip_prefix('!') {
+            self.scroll.pin_to_bottom();
             self.run_bang(cmd.trim().to_string(), true);
             return;
         }
@@ -659,6 +681,7 @@ impl TuiRuntime {
         }
 
         self.session.entries.push(SessionEntry::User { text });
+        self.scroll.pin_to_bottom();
         self.start_model_turn();
     }
 
@@ -667,8 +690,12 @@ impl TuiRuntime {
             return;
         }
         self.tool_running = true;
-        self.streaming.active = true;
-        self.streaming.active_tool = Some(format!("!{command}"));
+        self.streaming = StreamingView {
+            active: true,
+            reasoning: String::new(),
+            text: String::new(),
+            active_tool: Some(format!("!{command}")),
+        };
         let cwd = self.cwd.clone();
         let env = SessionToolEnv {
             session_id: self.session.session_id.clone(),
@@ -759,8 +786,12 @@ impl TuiRuntime {
                     self.notice(NoticeLevel::Warning, "Nothing to compact yet.");
                     return;
                 };
-                self.streaming.active = true;
-                self.streaming.active_tool = Some("compact".to_string());
+                self.streaming = StreamingView {
+                    active: true,
+                    reasoning: String::new(),
+                    text: String::new(),
+                    active_tool: Some("compact".to_string()),
+                };
                 let c = self.client.clone();
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
@@ -1014,6 +1045,7 @@ impl TuiRuntime {
                     } else if !self.input.is_empty() {
                         self.input.clear();
                         self.cursor_chars = 0;
+                        self.input_scroll_row = 0;
                     } else {
                         self.should_quit = true;
                     }
@@ -1030,6 +1062,7 @@ impl TuiRuntime {
                 KeyCode::Char('u') => {
                     self.input.clear();
                     self.cursor_chars = 0;
+                    self.input_scroll_row = 0;
                     return;
                 }
                 _ => {}
@@ -1044,16 +1077,36 @@ impl TuiRuntime {
                     }
             }
             KeyCode::PageUp => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(10);
+                self.scroll.page_up();
             }
             KeyCode::PageDown => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(10);
+                self.scroll.page_down();
             }
             KeyCode::Up => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(2);
+                if !self.input.is_empty() {
+                    let w = self.last_input_inner_w.max(1);
+                    if layout_input(&self.input, self.cursor_chars, w).rows.len() > 1
+                        && let Some(next_cursor) =
+                            move_cursor_row(&self.input, self.cursor_chars, w, -1)
+                    {
+                        self.cursor_chars = next_cursor;
+                        return;
+                    }
+                }
+                self.scroll.scroll_up(2);
             }
             KeyCode::Down => {
-                self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(2);
+                if !self.input.is_empty() {
+                    let w = self.last_input_inner_w.max(1);
+                    if layout_input(&self.input, self.cursor_chars, w).rows.len() > 1
+                        && let Some(next_cursor) =
+                            move_cursor_row(&self.input, self.cursor_chars, w, 1)
+                    {
+                        self.cursor_chars = next_cursor;
+                        return;
+                    }
+                }
+                self.scroll.scroll_down(2);
             }
             KeyCode::Enter => {
                 if key.modifiers.contains(KeyModifiers::SHIFT)
@@ -1095,6 +1148,9 @@ impl TuiRuntime {
                 }
             }
             KeyCode::Char(c) => {
+                if c.is_control() {
+                    return;
+                }
                 let byte_idx = self
                     .input
                     .char_indices()
@@ -1106,6 +1162,27 @@ impl TuiRuntime {
             }
             _ => {}
         }
+    }
+
+    fn handle_paste(&mut self, data: &str) {
+        if self.modal.is_some() {
+            return;
+        }
+        // Terminals often translate pasted newlines to bare `\r` inside bracketed paste;
+        // normalize CRLF and bare CR to `\n` before sanitizing so multi-line pastes keep all lines.
+        let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+        let clean = crate::util::sanitize_for_tui(&normalized);
+        if clean.is_empty() {
+            return;
+        }
+        let byte_idx = self
+            .input
+            .char_indices()
+            .nth(self.cursor_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(self.input.len());
+        self.input.insert_str(byte_idx, &clean);
+        self.cursor_chars += clean.chars().count();
     }
 
     fn handle_app_event(&mut self, ev: AppEvent) {
@@ -1203,7 +1280,7 @@ impl TuiRuntime {
                 }
             },
             AppEvent::TurnStreamFailed(err) => {
-                self.streaming.active = false;
+                self.streaming = StreamingView::default();
                 self.active_abort = None;
                 match err {
                     LeaseError::InsufficientMemory { check, .. } => {
@@ -1276,7 +1353,6 @@ impl TuiRuntime {
                     display_text,
                     is_error,
                 });
-                self.scroll_from_bottom = 0;
                 if was_aborted {
                     // Record aborted results for any remaining queued tool calls so there are
                     // no orphaned function_call items, and do NOT trigger a new model turn.
@@ -1586,7 +1662,12 @@ pub async fn run_tui_with_session(
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), ResetColor, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            ResetColor,
+            LeaveAlternateScreen
+        );
         prev_hook(info);
     }));
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {e}"))?;
@@ -1594,6 +1675,7 @@ pub async fn run_tui_with_session(
     execute!(
         stdout,
         EnterAlternateScreen,
+        EnableBracketedPaste,
         SetAttribute(CAttribute::Reset),
         ResetColor,
         TermClear(TermClearType::All),
@@ -1614,6 +1696,7 @@ pub async fn run_tui_with_session(
 
     let loop_res: Result<(), String> = async {
         loop {
+            let mut outcome = UiRenderOutcome::default();
             terminal
                 .draw(|f| {
                     let view = UiViewState {
@@ -1626,15 +1709,17 @@ pub async fn run_tui_with_session(
                         entries: &rt.session.entries,
                         streaming: &rt.streaming,
                         show_thinking: rt.show_thinking,
-                        scroll_from_bottom: rt.scroll_from_bottom,
+                        scroll: rt.scroll,
                         input: &rt.input,
                         cursor_chars: rt.cursor_chars,
+                        input_scroll_row: rt.input_scroll_row,
                         modal: rt.modal.as_ref(),
                         tick: rt.tick,
                     };
-                    render_ui(f, &view);
+                    outcome = render_ui(f, &view);
                 })
                 .map_err(|e| format!("Terminal draw error: {e}"))?;
+            rt.apply_render_outcome(outcome);
 
             if rt.should_quit {
                 break;
@@ -1647,6 +1732,8 @@ pub async fn run_tui_with_session(
                 maybe_term = term_events.next() => {
                     match maybe_term {
                         Some(Ok(Event::Key(key))) => rt.handle_key(key),
+                        Some(Ok(Event::Paste(data))) => rt.handle_paste(&data),
+                        Some(Ok(Event::Resize(_, _))) => {}
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => break,
                     }
@@ -1676,7 +1763,12 @@ pub async fn run_tui_with_session(
     // Persist session state on exit and cleanly restore terminal + release lease!
     rt.persist_session();
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), ResetColor, LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        ResetColor,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
 
     prog_handle.abort();
@@ -1810,5 +1902,55 @@ mod tests {
         rt.handle_slash_command("resume 1");
         assert_eq!(rt.session.session_id, orig_sid);
         assert_eq!(rt.session.latest_response_id(), Some("resp_saved_1"));
+    }
+
+    #[test]
+    fn paste_multiline_navigation_and_stale_stream_reset() {
+        let mut rt = test_runtime();
+        rt.last_input_inner_w = 10;
+
+        // Multi-line paste inserts normalized newlines without submitting and expands rows.
+        rt.handle_paste("hello world\r\nsecond\tline\x1b[31m!\x1b[0m");
+        assert!(rt.session.entries.is_empty());
+        assert_eq!(rt.input, "hello world\nsecond  line!");
+        assert_eq!(rt.cursor_chars, rt.input.chars().count());
+
+        // Terminals that deliver bare `\r` inside bracketed paste must keep all lines.
+        rt.input.clear();
+        rt.cursor_chars = 0;
+        rt.handle_paste("a\rb\rc");
+        assert_eq!(rt.input, "a\nb\nc");
+        assert_eq!(rt.cursor_chars, 5);
+
+        // Restore multi-line input and verify Up moves cursor between visual rows first.
+        rt.input = "hello world\nsecond  line!".into();
+        rt.cursor_chars = rt.input.chars().count();
+
+        // Up moves cursor between visual rows inside multi-line input before scrolling transcript.
+        let before_cursor = rt.cursor_chars;
+        rt.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(rt.cursor_chars < before_cursor);
+        assert!(rt.scroll.pinned_to_bottom);
+
+        // On single-line/empty input, Up scrolls transcript.
+        rt.input.clear();
+        rt.cursor_chars = 0;
+        rt.scroll.last_total_rows = 50;
+        rt.scroll.last_viewport_h = 20;
+        rt.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(!rt.scroll.pinned_to_bottom);
+        assert_eq!(rt.scroll.offset_from_bottom, 2);
+
+        // TurnStreamFailed clears stale reasoning/text so subsequent actions cannot leak them.
+        rt.streaming = StreamingView {
+            active: true,
+            reasoning: "stale thought".into(),
+            text: "stale text".into(),
+            active_tool: None,
+        };
+        rt.handle_app_event(AppEvent::TurnStreamFailed(LeaseError::Network("oops".into())));
+        assert!(!rt.streaming.active);
+        assert!(rt.streaming.reasoning.is_empty());
+        assert!(rt.streaming.text.is_empty());
     }
 }

@@ -1395,7 +1395,9 @@ rg -n \"needle\" src/ | head -n 5
         use crate::client::{ClientMetrics, ClientToolCall};
         use crate::manager::LoadProgressSnapshot;
         use crate::tui::session::{NoticeLevel, SessionEntry};
-        use crate::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
+        use crate::tui::ui::{
+            ActiveModal, StreamingView, TranscriptScrollState, UiViewState, render_ui,
+        };
 
         let entries = vec![
             SessionEntry::User {
@@ -1455,9 +1457,10 @@ rg -n \"needle\" src/ | head -n 5
                 entries: &entries,
                 streaming: &streaming,
                 show_thinking: true,
-                scroll_from_bottom: 0,
+                scroll: TranscriptScrollState::default(),
                 input: "",
                 cursor_chars: 0,
+                input_scroll_row: 0,
                 modal: None,
                 tick: 0,
             };
@@ -1512,9 +1515,10 @@ rg -n \"needle\" src/ | head -n 5
                 entries: &[],
                 streaming: &idle_stream,
                 show_thinking: true,
-                scroll_from_bottom: 0,
+                scroll: TranscriptScrollState::default(),
                 input: "",
                 cursor_chars: 0,
+                input_scroll_row: 0,
                 modal: Some(&edit_modal),
                 tick: 0,
             };

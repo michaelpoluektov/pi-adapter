@@ -43,7 +43,7 @@ use chardx::tools::sandbox::{
 use chardx::tools::{SessionToolEnv, execute_tool};
 use chardx::tui::session::{NoticeLevel, SessionEntry, SessionState};
 use chardx::tui::session_store::{list_sessions, load_session, save_session};
-use chardx::tui::ui::{ActiveModal, StreamingView, UiViewState, render_ui};
+use chardx::tui::ui::{ActiveModal, StreamingView, TranscriptScrollState, UiViewState, render_ui};
 use chardx::tui::{HELP_TEXT, run_headless_print};
 
 #[derive(Debug, Clone)]
@@ -1101,9 +1101,10 @@ fn base_view<'a>(
         entries: &[],
         streaming,
         show_thinking: true,
-        scroll_from_bottom: 0,
+        scroll: TranscriptScrollState::default(),
         input: "",
         cursor_chars: 0,
+        input_scroll_row: 0,
         modal: None,
         tick: 0,
     }
@@ -1239,7 +1240,9 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
 
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
-        .draw(|f| render_ui(f, &base_view(&idle_prog, &idle_metrics, &idle_stream)))
+        .draw(|f| {
+            render_ui(f, &base_view(&idle_prog, &idle_metrics, &idle_stream));
+        })
         .unwrap();
     let startup_buf = terminal.backend().buffer();
     let startup_top_row = buffer_row_text(startup_buf, 0);

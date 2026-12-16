@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -200,6 +201,168 @@ pub fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
+#[inline]
+fn is_forbidden_tui_char(c: char) -> bool {
+    let cp = c as u32;
+    (c.is_control() && c != '\n') || (0xFFF9..=0xFFFB).contains(&cp)
+}
+
+/// Fast check for whether `s` contains ANSI escapes, CR, tabs, or control characters
+/// that could desynchronize terminal cursor tracking in `ratatui`.
+pub fn needs_tui_sanitize(s: &str) -> bool {
+    s.chars().any(is_forbidden_tui_char)
+}
+
+/// Sanitize arbitrary text (bash stdout/stderr, tool output, model output, pasted text) for safe
+/// rendering into `ratatui`'s `Buffer`:
+/// - Strips ANSI CSI (`\x1b[...`), OSC (`\x1b]...BEL/ST`), DCS/SOS/PM/APC, 3-byte charset, and
+///   2-byte ESC sequences.
+/// - Normalizes `\r\n` to `\n` and applies carriage-return overwrite semantics for bare `\r`
+///   progress lines (retaining the last non-empty `\r`-delimited segment per line).
+/// - Expands `\t` to 4-column tab stops using ASCII spaces so `Buffer` never stores raw `0x09`.
+/// - Drops all remaining C0/C1/DEL control characters (except `\n`) and Unicode annotation controls.
+///
+/// Postcondition: every char `c` in the returned string satisfies `c == '\n' || !c.is_control()`.
+pub fn sanitize_for_tui(s: &str) -> String {
+    if !needs_tui_sanitize(s) {
+        return s.to_string();
+    }
+
+    // Pass 1: strip ANSI escape sequences, collapse CRLF -> LF, drop non-(\n,\r,\t) controls.
+    let mut stripped = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // CSI: ESC [ params intermediates final (@..=~)
+                    chars.next();
+                    while let Some(&ch) = chars.peek() {
+                        if ch == '\n' {
+                            break;
+                        }
+                        chars.next();
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: ESC ] ... (BEL | ESC \ | C1 ST)
+                    chars.next();
+                    while let Some(&ch) = chars.peek() {
+                        if ch == '\n' {
+                            break;
+                        }
+                        chars.next();
+                        if ch == '\x07' || ch == '\u{009c}' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    // DCS / SOS / PM / APC: terminated by ST (ESC \ or C1 ST)
+                    chars.next();
+                    while let Some(&ch) = chars.peek() {
+                        if ch == '\n' {
+                            break;
+                        }
+                        chars.next();
+                        if ch == '\u{009c}' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '#' | ' ') => {
+                    // 3-byte charset/designate sequence
+                    chars.next();
+                    if let Some(&ch) = chars.peek()
+                        && ch != '\n'
+                    {
+                        chars.next();
+                    }
+                }
+                Some(ch) if ('0'..='~').contains(&ch) => {
+                    // 2-byte Fe/Fp/Fs ESC sequence
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                // CRLF -> LF (handled on next iteration)
+                continue;
+            }
+            stripped.push('\r');
+            continue;
+        }
+        if c == '\n' || c == '\t' {
+            stripped.push(c);
+            continue;
+        }
+        if !is_forbidden_tui_char(c) {
+            stripped.push(c);
+        }
+    }
+
+    // Pass 2: resolve bare CR overwrites and expand tabs to 4-column stops per line.
+    if !stripped.contains('\r') && !stripped.contains('\t') {
+        return stripped;
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    for (idx, raw_line) in stripped.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let resolved = if raw_line.contains('\r') {
+            raw_line
+                .rsplit('\r')
+                .find(|seg| !seg.is_empty())
+                .unwrap_or("")
+        } else {
+            raw_line
+        };
+        if resolved.contains('\t') {
+            let mut col = 0usize;
+            for ch in resolved.chars() {
+                if ch == '\t' {
+                    let spaces = 4 - (col % 4);
+                    for _ in 0..spaces {
+                        out.push(' ');
+                    }
+                    col += spaces;
+                } else {
+                    out.push(ch);
+                    col += 1;
+                }
+            }
+        } else {
+            out.push_str(resolved);
+        }
+    }
+    out
+}
+
+/// Zero-allocation wrapper around [`sanitize_for_tui`] when `s` is already clean.
+pub fn sanitize_for_tui_cow(s: &str) -> Cow<'_, str> {
+    if needs_tui_sanitize(s) {
+        Cow::Owned(sanitize_for_tui(s))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +405,11 @@ mod tests {
         assert!(base64_decode("abc").is_err());
         assert!(base64_decode("ab!d").is_err());
         assert!(base64_decode("Zg==AAAA").is_err());
+
+        // Terminal sanitizer: CSI, OSC (BEL & ST), DCS, 2/3-byte ESC, CRLF, bare CR, tabs, C0/C1
+        assert_eq!(
+            sanitize_for_tui("\x1b[32mhi\x1b[0m\tthere\r\n10%\r50%\r100%\n\x1b]8;;url\x07lbl\x1b]8;;\x1b\\\x1b(B\x1b7\x07\x08\x7f\u{0085}ok"),
+            "hi  there\n100%\nlblok"
+        );
     }
 }

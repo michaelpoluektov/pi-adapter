@@ -391,7 +391,7 @@ pub async fn execute(
         .result
 }
 
-/// User `!cmd` / `!!cmd` helper matching PI_SPEC Section 6.2 (strips ANSI + CR, supports abort).
+/// User `!cmd` / `!!cmd` helper matching PI_SPEC Section 6.2 (strips ANSI/OSC + CR + expands tabs, supports abort).
 pub async fn run_user_bang_command(
     command: &str,
     cwd: &Path,
@@ -400,7 +400,7 @@ pub async fn run_user_bang_command(
 ) -> (String, Option<i32>, bool) {
     let res = execute(&json!({ "command": command }), cwd, session_env, abort).await;
     let raw = res.as_text();
-    let cleaned = strip_ansi_and_control(&raw);
+    let cleaned = crate::util::sanitize_for_tui(&raw);
     let is_err = res.is_error;
     let code = if !is_err {
         Some(0)
@@ -410,37 +410,4 @@ pub async fn run_user_bang_command(
             .and_then(|(_, tail)| tail.trim().parse::<i32>().ok())
     };
     (cleaned, code, is_err)
-}
-
-fn strip_ansi_and_control(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ('@'..='~').contains(&ch) {
-                        break;
-                    }
-                }
-                continue;
-            }
-            continue;
-        }
-        if c == '\r' {
-            continue;
-        }
-        let cp = c as u32;
-        if (cp <= 0x08)
-            || cp == 0x0B
-            || cp == 0x0C
-            || (0x0E..=0x1F).contains(&cp)
-            || (0xFFF9..=0xFFFB).contains(&cp)
-        {
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
