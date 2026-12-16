@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -182,7 +181,7 @@ pub fn denied_reason(tool_name: &str) -> String {
 ///   (requiring interactive approval in TUI or blocking in headless mode).
 /// - All other mutating tools (`write`, `edit`, or unsandboxed `bash`) use `check_tool_gate`.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_tool_with_gate<F, Fut>(
+pub fn execute_tool_with_gate<F>(
     tool_name: &str,
     parsed_args: &Value,
     cwd: &Path,
@@ -193,18 +192,17 @@ pub async fn execute_tool_with_gate<F, Fut>(
     request_approval: F,
 ) -> ToolExecResult
 where
-    F: FnOnce(ApprovalPrompt) -> Fut,
-    Fut: Future<Output = bool>,
+    F: FnOnce(ApprovalPrompt) -> bool,
 {
     if allow_unconfirmed
         || std::env::var("QWEN4_ALLOW_UNCONFIRMED_WRITES").as_deref() == Ok("1")
         || is_read_only_tool(tool_name)
     {
-        return execute_tool(tool_name, parsed_args, cwd, session_env, abort).await;
+        return execute_tool(tool_name, parsed_args, cwd, session_env, abort);
     }
 
     if tool_name == "bash" && sandbox::sandbox_enabled() {
-        return match sandbox::probe_bash(parsed_args, cwd, session_env, abort).await {
+        return match sandbox::probe_bash(parsed_args, cwd, session_env, abort) {
             SandboxProbe::Aborted(res) | SandboxProbe::InvalidInput(res) => res,
             SandboxProbe::Completed(obs) => match ReadOnlyPolicy.evaluate(&obs) {
                 SandboxPolicyDecision::Allow => obs.result,
@@ -216,8 +214,8 @@ where
                         ));
                     }
                     let prompt = describe_bash_with_sandbox(parsed_args, &summary);
-                    if request_approval(prompt).await {
-                        bash::execute(parsed_args, cwd, session_env, abort).await
+                    if request_approval(prompt) {
+                        bash::execute(parsed_args, cwd, session_env, abort)
                     } else {
                         ToolExecResult::err(denied_reason("bash"))
                     }
@@ -232,8 +230,8 @@ where
                 let note =
                     format!("Sandbox unavailable ({err}); approval required to run directly.");
                 let prompt = describe_bash_with_sandbox(parsed_args, &note);
-                if request_approval(prompt).await {
-                    bash::execute(parsed_args, cwd, session_env, abort).await
+                if request_approval(prompt) {
+                    bash::execute(parsed_args, cwd, session_env, abort)
                 } else {
                     ToolExecResult::err(denied_reason("bash"))
                 }
@@ -242,11 +240,11 @@ where
     }
 
     match check_tool_gate(tool_name, parsed_args, allow_unconfirmed, has_ui) {
-        GateDecision::Allow => execute_tool(tool_name, parsed_args, cwd, session_env, abort).await,
+        GateDecision::Allow => execute_tool(tool_name, parsed_args, cwd, session_env, abort),
         GateDecision::Block(reason) => ToolExecResult::err(reason),
         GateDecision::RequireApproval(prompt) => {
-            if request_approval(prompt).await {
-                execute_tool(tool_name, parsed_args, cwd, session_env, abort).await
+            if request_approval(prompt) {
+                execute_tool(tool_name, parsed_args, cwd, session_env, abort)
             } else {
                 ToolExecResult::err(denied_reason(tool_name))
             }

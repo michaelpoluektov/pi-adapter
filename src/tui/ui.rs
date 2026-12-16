@@ -22,7 +22,8 @@ const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub enum ActiveModal {
     LowRam {
         check: MemoryCheck,
-        selected: usize, // 0 = Retry, 1 = Load anyway, 2 = Cancel
+        for_vision: bool,
+        selected: usize, // 0 = Retry, 1 = Load [Vision] anyway, 2 = Cancel
     },
     ApproveTool {
         prompt: ApprovalPrompt,
@@ -1530,21 +1531,40 @@ fn render_modal(
     cached_modal: &mut Option<CachedApprovalModal>,
 ) {
     match modal {
-        ActiveModal::LowRam { check, selected } => {
+        ActiveModal::LowRam {
+            check,
+            for_vision,
+            selected,
+        } => {
             *cached_modal = None;
             let avail = fmt_gib_mib(check.mem_available_mib);
             let need = fmt_gib_mib(check.threshold_mib);
             let model = fmt_gib_mib(check.required_mib);
             let headroom = fmt_gib_mib(check.headroom_mib);
             let shortfall = fmt_gib_mib(check.shortfall_mib);
-            let title = format!(
-                " Insufficient RAM to load Qwen4 ({avail} GiB free / {need} GiB needed · free ~{shortfall} GiB) "
-            );
-            let detail = format!(
-                "Need {need} GiB ({model} GiB model + {headroom} GiB headroom); {avail} GiB available."
-            );
+            let (title, detail, choices) = if *for_vision {
+                (
+                    format!(
+                        " Insufficient RAM to load Vision encoder ({avail} GiB free / {need} GiB needed · free ~{shortfall} GiB) "
+                    ),
+                    format!(
+                        "Need {need} GiB ({model} GiB vision + {headroom} GiB headroom); {avail} GiB available."
+                    ),
+                    ["Retry", "Load Vision anyway", "Cancel"],
+                )
+            } else {
+                (
+                    format!(
+                        " Insufficient RAM to load Qwen4 ({avail} GiB free / {need} GiB needed · free ~{shortfall} GiB) "
+                    ),
+                    format!(
+                        "Need {need} GiB ({model} GiB model + {headroom} GiB headroom); {avail} GiB available."
+                    ),
+                    ["Retry", "Load anyway (ignore RAM check)", "Cancel"],
+                )
+            };
 
-            let popup = centered_rect(76, 11, area);
+            let popup = centered_rect(88, 11, area);
             frame.render_widget(Clear, popup);
             let block = bordered_block(Color::Yellow).title(title);
             let inner = block.inner(popup);
@@ -1566,7 +1586,6 @@ fn render_modal(
                 rows[0],
             );
 
-            let choices = ["Retry", "Load anyway (ignore RAM check)", "Cancel"];
             let selected_style = Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)

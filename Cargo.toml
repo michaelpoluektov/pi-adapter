@@ -11,14 +11,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
-bytes = "1"
-crossterm = { version = "0.28", default-features = false, features = ["events", "event-stream"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-http = "1"
-http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+crossterm = { version = "0.28", default-features = false, features = ["events"] }
 libc = "0.2"
 log = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -29,7 +22,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 similar = { version = "3", default-features = false, features = ["text"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "process", "macros", "signal"] }
 unicode-normalization = "0.1"
 
 [profile.dev.package."*"]

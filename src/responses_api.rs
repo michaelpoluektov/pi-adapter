@@ -25,6 +25,7 @@ pub struct ApiError {
     pub status: u16,
     pub message: String,
     pub code: String,
+    pub scope: Option<String>,
     pub details: Option<Value>,
 }
 
@@ -34,13 +35,33 @@ impl ApiError {
             status,
             message: message.into(),
             code: code.into(),
+            scope: None,
             details: None,
         }
+    }
+
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
     }
 
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
+    }
+
+    pub fn insufficient_vision_memory(check: crate::manager::MemoryCheck) -> Self {
+        let msg = format!(
+            "Insufficient available RAM to load Vision encoder: need {} MiB ({} MiB vision + {} MiB headroom), {} MiB available (short by {} MiB).",
+            check.threshold_mib,
+            check.required_mib,
+            check.headroom_mib,
+            check.mem_available_mib,
+            check.shortfall_mib
+        );
+        Self::new(507, msg, "insufficient_memory")
+            .with_scope("vision")
+            .with_details(serde_json::to_value(check).unwrap_or(Value::Null))
     }
 
     pub fn to_body(&self) -> Value {
@@ -53,8 +74,14 @@ impl ApiError {
         err.insert("message".to_string(), Value::String(self.message.clone()));
         err.insert("type".to_string(), Value::String(err_type.to_string()));
         err.insert("code".to_string(), Value::String(self.code.clone()));
+        if let Some(scope) = &self.scope {
+            err.insert("scope".to_string(), Value::String(scope.clone()));
+        }
         if let Some(d) = &self.details {
             err.insert("details".to_string(), d.clone());
+            if self.code == "insufficient_memory" {
+                err.insert("memory".to_string(), d.clone());
+            }
         }
         json!({ "error": Value::Object(err) })
     }
@@ -611,6 +638,10 @@ impl ResponsesService {
             spec: obj.get("spec").and_then(|v| v.as_i64()).map(|n| n as i32),
         };
         let store_flag = obj.get("store").and_then(|v| v.as_bool()).unwrap_or(true);
+        let force_vision = obj
+            .get("force_vision")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let resp_id = new_id("resp");
         let created_at = now_unix_secs();
@@ -633,6 +664,7 @@ impl ResponsesService {
             max_out,
             &sampling_req,
             store_flag,
+            force_vision,
             SseEmitter::new(emit_sse),
             abort,
         );
@@ -663,6 +695,7 @@ impl ResponsesService {
         max_out: usize,
         sampling_req: &SamplingRequestParams,
         store_flag: bool,
+        force_vision: bool,
         mut emitter: SseEmitter<'_>,
         abort: Option<&Arc<AtomicBool>>,
     ) -> Result<Value, ApiError> {
@@ -872,6 +905,27 @@ impl ResponsesService {
                 ),
                 "context_length_exceeded",
             ));
+        }
+
+        let has_images = match &prefill_plan {
+            PrefillPlan::Single { images, .. } => !images.is_empty(),
+            PrefillPlan::PrefixMiss { suffix_images, .. } => !suffix_images.is_empty(),
+        };
+        if has_images
+            && !force_vision
+            && let Some(mgr) = &self.manager
+        {
+            let mc = mgr.check_vision_memory();
+            if !mc.ok {
+                log::warn!(
+                    "Refusing Vision encoder load on {resp_id}: MemAvailable={} MiB < threshold={} MiB ({} + {} headroom)",
+                    mc.mem_available_mib,
+                    mc.threshold_mib,
+                    mc.required_mib,
+                    mc.headroom_mib
+                );
+                return Err(ApiError::insufficient_vision_memory(mc));
+            }
         }
 
         let base_resp = json!({

@@ -2,6 +2,7 @@ pub mod client;
 pub mod config;
 pub mod downloader;
 pub mod engine;
+pub mod http_lite;
 pub mod manager;
 pub mod prompt;
 pub mod qwen4_format;

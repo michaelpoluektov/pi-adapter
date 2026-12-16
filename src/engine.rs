@@ -524,14 +524,33 @@ impl SubprocessEngine {
         }
         // Do NOT set Linux `PR_SET_PDEATHSIG` here: on Linux, `PDEATHSIG` fires when the
         // spawning OS thread (`task_struct`) exits — not when the parent process exits.
-        // Because `EngineManager::ensure_loaded` runs inside `tokio::task::spawn_blocking`,
-        // Tokio reaps idle blocking threads after ~10s, which would spuriously SIGTERM a
-        // live `qwen4-engine` between turns. Orphan cleanup is already handled by stdin-EOF
-        // exit in `qwen4-engine --serve`, `SubprocessEngine::drop()`, and systemd cgroups.
+        // Because `EngineManager::ensure_loaded` runs on a per-request worker thread that exits
+        // once the HTTP request finishes, `PDEATHSIG` would spuriously SIGTERM a live
+        // `qwen4-engine` between turns. Orphan cleanup is already handled by stdin-EOF exit
+        // in `qwen4-engine --serve`, `SubprocessEngine::drop()`, and systemd cgroups.
 
-        let mut child = cmd.spawn().map_err(|e| {
-            EngineError::generic(format!("Failed to spawn {}: {e}", argv.join(" ")))
-        })?;
+        let mut child = {
+            let mut attempt = 0u32;
+            loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(e)
+                        if (e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            || e.raw_os_error() == Some(libc::ETXTBSY))
+                            && attempt < 8 =>
+                    {
+                        attempt += 1;
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        return Err(EngineError::generic(format!(
+                            "Failed to spawn {}: {e}",
+                            argv.join(" ")
+                        )));
+                    }
+                }
+            }
+        };
 
         let child_stdin = child
             .stdin

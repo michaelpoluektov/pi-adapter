@@ -7,7 +7,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 
 use crate::engine::{
     DecodeOptions, DecodeResult, ENGINE_DEFAULT_MAX_CTX, ENGINE_DEFAULT_POOL_MIB, EngineClient,
@@ -215,7 +214,7 @@ pub struct EngineManagerOptions {
 impl Default for EngineManagerOptions {
     fn default() -> Self {
         Self {
-            ram_headroom_mib: 1536,
+            ram_headroom_mib: 512,
             required_ram_mib: 0,
             lease_grace_s: 15.0,
             idle_timeout_s: 0.0,
@@ -225,6 +224,137 @@ impl Default for EngineManagerOptions {
             ready_timeout: Duration::from_secs(180),
             engine_factory: None,
             meminfo_reader: None,
+        }
+    }
+}
+
+struct ProgressState {
+    version: u64,
+    snapshot: LoadProgressSnapshot,
+    closed: bool,
+}
+
+struct ProgressChannel {
+    state: Mutex<ProgressState>,
+    cv: Condvar,
+}
+
+impl ProgressChannel {
+    fn new(initial: LoadProgressSnapshot) -> Self {
+        Self {
+            state: Mutex::new(ProgressState {
+                version: 0,
+                snapshot: initial,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, snapshot: LoadProgressSnapshot) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.version = st.version.wrapping_add(1);
+        st.snapshot = snapshot;
+        self.cv.notify_all();
+    }
+
+    fn current(&self) -> LoadProgressSnapshot {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .clone()
+    }
+
+    fn subscribe(self: &Arc<Self>) -> (LoadProgressSnapshot, ProgressSubscription) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = st.snapshot.clone();
+        let ver = st.version;
+        drop(st);
+        (
+            snap,
+            ProgressSubscription {
+                inner: Arc::clone(self),
+                seen_version: ver,
+            },
+        )
+    }
+
+    fn wake_all(&self) {
+        let _st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ProgressWait {
+    Changed(LoadProgressSnapshot),
+    Timeout,
+    Closed,
+}
+
+pub struct ProgressSubscription {
+    inner: Arc<ProgressChannel>,
+    seen_version: u64,
+}
+
+impl ProgressSubscription {
+    pub fn wait_change(&mut self, timeout: Option<Duration>, cancel: &AtomicBool) -> ProgressWait {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Ordering::Acquire) || st.closed {
+            return ProgressWait::Closed;
+        }
+        if st.version != self.seen_version {
+            self.seen_version = st.version;
+            return ProgressWait::Changed(st.snapshot.clone());
+        }
+
+        match timeout {
+            None => {
+                while st.version == self.seen_version
+                    && !st.closed
+                    && !cancel.load(Ordering::Acquire)
+                {
+                    st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            Some(dur) => {
+                let deadline = Instant::now() + dur;
+                while st.version == self.seen_version
+                    && !st.closed
+                    && !cancel.load(Ordering::Acquire)
+                {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return ProgressWait::Timeout;
+                    };
+                    let (next, res) = self
+                        .inner
+                        .cv
+                        .wait_timeout(st, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next;
+                    if res.timed_out()
+                        && st.version == self.seen_version
+                        && !st.closed
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        return ProgressWait::Timeout;
+                    }
+                }
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) || st.closed {
+            ProgressWait::Closed
+        } else {
+            self.seen_version = st.version;
+            ProgressWait::Changed(st.snapshot.clone())
         }
     }
 }
@@ -263,7 +393,7 @@ pub struct EngineManager {
     model_fingerprint: String,
     static_info: EngineInfo,
     state: Mutex<ManagerState>,
-    progress_tx: watch::Sender<LoadProgressSnapshot>,
+    progress: Arc<ProgressChannel>,
     metrics: Mutex<LiveMetricsSnapshot>,
     watchdog_stop: Arc<WatchdogStop>,
     watchdog_closed: AtomicBool,
@@ -307,7 +437,7 @@ impl EngineManager {
                 .to_string(),
         };
 
-        let (progress_tx, _) = watch::channel(LoadProgressSnapshot::default());
+        let progress = Arc::new(ProgressChannel::new(LoadProgressSnapshot::default()));
         let metrics = LiveMetricsSnapshot::idle(default_max_ctx);
         let watchdog_stop = Arc::new(WatchdogStop {
             stopped: Mutex::new(false),
@@ -341,7 +471,7 @@ impl EngineManager {
                 last_unload_reason: None,
                 before_unload_hooks: Vec::new(),
             }),
-            progress_tx,
+            progress,
             metrics: Mutex::new(metrics),
             watchdog_stop,
             watchdog_closed: AtomicBool::new(false),
@@ -388,12 +518,17 @@ impl EngineManager {
         Arc::clone(&self.exec_lock)
     }
 
-    pub fn subscribe_progress(&self) -> watch::Receiver<LoadProgressSnapshot> {
-        self.progress_tx.subscribe()
+    pub fn subscribe_progress(&self) -> (LoadProgressSnapshot, ProgressSubscription) {
+        let (mut snap, sub) = self.progress.subscribe();
+        self.enrich_loading_elapsed(&mut snap);
+        (snap, sub)
     }
 
-    pub fn current_progress(&self) -> LoadProgressSnapshot {
-        let mut snap = self.progress_tx.borrow().clone();
+    pub fn notify_progress_waiters(&self) {
+        self.progress.wake_all();
+    }
+
+    fn enrich_loading_elapsed(&self, snap: &mut LoadProgressSnapshot) {
         if snap.state == "loading"
             && let Ok(st) = self.state.lock()
             && let Some(t0) = st.load_started
@@ -404,6 +539,11 @@ impl EngineManager {
                 snap.bytes_per_sec = (snap.done_bytes as f64) / elapsed;
             }
         }
+    }
+
+    pub fn current_progress(&self) -> LoadProgressSnapshot {
+        let mut snap = self.progress.current();
+        self.enrich_loading_elapsed(&mut snap);
         snap
     }
 
@@ -460,6 +600,44 @@ impl EngineManager {
             mem_available_mib: avail,
             swap_free_mib: swap_free,
             required_mib: req,
+            headroom_mib: headroom,
+            threshold_mib: threshold,
+            shortfall_mib: shortfall,
+            ok,
+        }
+    }
+
+    /// Estimate transient RAM required to load the on-demand Vision encoder shard plus host
+    /// chunk buffer (`41 MiB`, fallback `900 MiB` if `vision_path` is unset/unreadable) on top
+    /// of `self.ram_headroom_mib`.
+    pub fn check_vision_memory(&self) -> MemoryCheck {
+        let mi = (self.meminfo_reader)();
+        let total = *mi.get("MemTotal").unwrap_or(&0);
+        let avail = *mi
+            .get("MemAvailable")
+            .or_else(|| mi.get("MemFree"))
+            .unwrap_or(&0);
+        let swap_free = *mi.get("SwapFree").unwrap_or(&0);
+        let vision_mib = self
+            .cfg
+            .vision_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .filter(|m| m.len() > 0)
+            .map(|m| (m.len() / (1024 * 1024)).saturating_add(41))
+            .unwrap_or(900);
+        let headroom = self.ram_headroom_mib;
+        let threshold = vision_mib.saturating_add(headroom);
+        let (ok, shortfall) = if total == 0 && avail == 0 {
+            (true, 0)
+        } else {
+            (avail >= threshold, threshold.saturating_sub(avail))
+        };
+        MemoryCheck {
+            mem_total_mib: total,
+            mem_available_mib: avail,
+            swap_free_mib: swap_free,
+            required_mib: vision_mib,
             headroom_mib: headroom,
             threshold_mib: threshold,
             shortfall_mib: shortfall,
@@ -677,7 +855,7 @@ impl EngineManager {
                 hook();
             }
             eng.close();
-            let _ = self.progress_tx.send_replace(LoadProgressSnapshot::default());
+            self.progress.publish(LoadProgressSnapshot::default());
             self.update_metrics(|m| {
                 m.generating = false;
                 m.phase = "idle".to_string();
@@ -703,7 +881,7 @@ impl EngineManager {
             st.loading = true;
             st.load_started = Some(t0);
         }
-        let _ = self.progress_tx.send_replace(LoadProgressSnapshot {
+        self.progress.publish(LoadProgressSnapshot {
             state: "loading".to_string(),
             stage: "init".to_string(),
             total_bytes: expected_bytes,
@@ -711,7 +889,7 @@ impl EngineManager {
         });
 
         info!("Loading qwen4-engine (reason={}, force={})...", reason, force);
-        let tx = self.progress_tx.clone();
+        let progress = Arc::clone(&self.progress);
         let cb: Arc<dyn Fn(LoadProgressUpdate) + Send + Sync> = Arc::new(move |upd| {
             let elapsed = t0.elapsed().as_secs_f64();
             let pct = if upd.total_bytes > 0 {
@@ -724,7 +902,7 @@ impl EngineManager {
             } else {
                 0.0
             };
-            let _ = tx.send_replace(LoadProgressSnapshot {
+            progress.publish(LoadProgressSnapshot {
                 state: "loading".to_string(),
                 stage: upd.stage,
                 done_bytes: upd.done_bytes,
@@ -746,7 +924,7 @@ impl EngineManager {
                     st.loading = false;
                     st.load_started = None;
                 }
-                let _ = self.progress_tx.send_replace(LoadProgressSnapshot {
+                self.progress.publish(LoadProgressSnapshot {
                     state: "error".to_string(),
                     stage: "error".to_string(),
                     total_bytes: expected_bytes,
@@ -793,10 +971,10 @@ impl EngineManager {
         }
         self.update_metrics(|m| m.max_ctx = eng_info.max_ctx);
         let (final_total, was_exact) = {
-            let cur = self.progress_tx.borrow();
+            let cur = self.progress.current();
             (cur.total_bytes.max(expected_bytes), cur.exact)
         };
-        let _ = self.progress_tx.send_replace(LoadProgressSnapshot {
+        self.progress.publish(LoadProgressSnapshot {
             state: "ready".to_string(),
             stage: "ready".to_string(),
             done_bytes: final_total,
@@ -874,7 +1052,7 @@ impl EngineManager {
             }
             st.unload_count
         };
-        let _ = self.progress_tx.send_replace(LoadProgressSnapshot::default());
+        self.progress.publish(LoadProgressSnapshot::default());
         self.update_metrics(|m| {
             m.generating = false;
             m.phase = "idle".to_string();
@@ -937,6 +1115,7 @@ impl EngineManager {
             let _ = h.join();
         }
         self.unload("shutdown", true, true);
+        self.progress.close();
     }
 }
 
@@ -1133,12 +1312,13 @@ mod tests {
         cfg.mtp_path = Some(mtp.clone());
         assert_eq!(estimate_required_mib(&cfg, 0), 14_819);
 
-        // mtp 1x32K int8 (engine default) -> 15,155 MiB model + 1,536 headroom = 16,691 MiB (16.30 GiB)
+        // mtp 1x32K int8 (engine default) -> 15,155 MiB model + 512 headroom = 15,667 MiB (15.30 GiB)
         cfg.max_ctx = None;
         cfg.kv_format = None;
         let default_req = estimate_required_mib(&cfg, 0);
         assert_eq!(default_req, 15_155);
-        assert_eq!(default_req + EngineManagerOptions::default().ram_headroom_mib, 16_691);
+        assert_eq!(EngineManagerOptions::default().ram_headroom_mib, 512);
+        assert_eq!(default_req + EngineManagerOptions::default().ram_headroom_mib, 15_667);
 
         // KV formats at 32K + MTP
         cfg.kv_format = Some("fp16".to_string());
@@ -1343,5 +1523,69 @@ mod tests {
         assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
 
         mgr.shutdown();
+    }
+
+    #[test]
+    fn check_vision_memory_uses_vision_file_size_plus_41_or_900_fallback_with_512_floor() {
+        let tmp = TempDir::new().unwrap();
+        let vision = tmp.path().join("Qwen4-35B-A3B-Vision.strata");
+        // Exact real Vision checkpoint size from downloader.rs (893,190,144 bytes = 851 MiB)
+        make_sparse(&vision, 893_190_144);
+
+        let avail = Arc::new(Mutex::new(1000u64));
+        let avail_r = Arc::clone(&avail);
+        let mut cfg = EngineLaunchConfig::new("qwen4-engine", PathBuf::from("/no/such/m.strata"));
+        cfg.vision_path = Some(vision);
+
+        let mgr = EngineManager::new(
+            cfg,
+            EngineManagerOptions {
+                meminfo_reader: Some(Arc::new(move || {
+                    HashMap::from([
+                        ("MemTotal".to_string(), 27_698),
+                        ("MemAvailable".to_string(), *avail_r.lock().unwrap()),
+                    ])
+                })),
+                ..EngineManagerOptions::default()
+            },
+        )
+        .unwrap();
+
+        // 851 + 41 = 892 MiB vision + 512 MiB default headroom = 1404 MiB
+        let mc_low = mgr.check_vision_memory();
+        assert_eq!(mc_low.required_mib, 892);
+        assert_eq!(mc_low.headroom_mib, 512);
+        assert_eq!(mc_low.threshold_mib, 1404);
+        assert_eq!(mc_low.shortfall_mib, 404);
+        assert!(!mc_low.ok);
+
+        *avail.lock().unwrap() = 1404;
+        let mc_ok = mgr.check_vision_memory();
+        assert!(mc_ok.ok);
+        assert_eq!(mc_ok.shortfall_mib, 0);
+        mgr.shutdown();
+
+        // Missing vision_path falls back to 900 MiB + 512 MiB = 1412 MiB
+        let cfg_missing = EngineLaunchConfig::new("qwen4-engine", PathBuf::from("/no/such/m.strata"));
+        let mgr2 = EngineManager::new(
+            cfg_missing,
+            EngineManagerOptions {
+                meminfo_reader: Some(Arc::new(|| {
+                    HashMap::from([
+                        ("MemTotal".to_string(), 27_698),
+                        ("MemAvailable".to_string(), 1200),
+                    ])
+                })),
+                ..EngineManagerOptions::default()
+            },
+        )
+        .unwrap();
+        let mc_fb = mgr2.check_vision_memory();
+        assert_eq!(mc_fb.required_mib, 900);
+        assert_eq!(mc_fb.headroom_mib, 512);
+        assert_eq!(mc_fb.threshold_mib, 1412);
+        assert_eq!(mc_fb.shortfall_mib, 212);
+        assert!(!mc_fb.ok);
+        mgr2.shutdown();
     }
 }

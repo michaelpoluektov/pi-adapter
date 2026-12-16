@@ -364,7 +364,7 @@ in
 
     ramHeadroomMib = lib.mkOption {
       type = lib.types.ints.unsigned;
-      default = 1536;
+      default = 512;
       description = "Minimum free OS RAM headroom (MiB) required above the model footprint before loading weights.";
     };
 

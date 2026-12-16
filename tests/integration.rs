@@ -1,30 +1,30 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use http::{Method, Request, header};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use serde_json::{Value, json};
 use chardx::util::TestTempDir as TempDir;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
 
-use chardx::client::{ClientMetrics, ClientToolCall, DaemonClient, ResponseStreamEvent};
+use chardx::client::{
+    ClientMetrics, ClientToolCall, DaemonClient, LeaseError, ResponseStreamEvent,
+};
 use chardx::config::{ChatArgs, Cli, Commands};
 use chardx::engine::{
     DecodeOptions, DecodeResult, EngineClient, EngineError, EngineInfo, EngineLaunchConfig,
     LoadProgressUpdate, PrefillProgress, PrefillResult, SubprocessEngine, format_decode_cmd,
 };
+use chardx::http_lite::{CancelToken, ServerConfig, ServerHandle, send_request, spawn_server};
 use chardx::manager::{EngineManager, EngineManagerOptions, LoadProgressSnapshot, MemoryCheck};
 use chardx::qwen4_format::{
     TempImageFiles, encode_system_prefix, prompt_ends_in_think,
@@ -32,7 +32,7 @@ use chardx::qwen4_format::{
 use chardx::responses_api::{
     HarnessConfig, ResponsesService, SamplingRequestParams, resolve_decode_options,
 };
-use chardx::server::build_router;
+use chardx::server::build_handler;
 use chardx::state_store::{CommitParams, StateStore, StoreError, hash_prefix_tokens};
 use chardx::tokenizer::Qwen4Tokenizer;
 use chardx::tools::gate::{describe_tool_call, execute_tool_with_gate};
@@ -300,58 +300,42 @@ struct TestHttp {
 }
 
 impl TestHttp {
-    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> (u16, String) {
-        let stream = TcpStream::connect(&self.addr).await.unwrap();
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut b = Request::builder()
-            .method(&method)
-            .uri(path)
-            .header(header::HOST, &self.addr)
-            .header(header::CONNECTION, "close");
-        let bytes = if let Some(val) = body {
-            b = b.header(header::CONTENT_TYPE, "application/json");
-            Bytes::from(serde_json::to_vec(val).unwrap())
-        } else {
-            Bytes::new()
-        };
-        let resp = sender.send_request(b.body(Full::new(bytes)).unwrap()).await.unwrap();
-        let status = resp.status().as_u16();
-        if method == Method::HEAD {
-            return (status, String::new());
-        }
-        let raw = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, String::from_utf8_lossy(&raw).into_owned())
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, String) {
+        let encoded = body.map(|val| serde_json::to_vec(val).unwrap());
+        let body_arg = encoded.as_deref().map(|b| ("application/json", b));
+        let resp = send_request(
+            &self.addr,
+            &self.addr,
+            method,
+            path,
+            body_arg,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
     }
 
-    async fn get_json(&self, path: &str) -> (u16, Value) {
-        let (st, txt) = self.send(Method::GET, path, None).await;
+    fn get_json(&self, path: &str) -> (u16, Value) {
+        let (st, txt) = self.send("GET", path, None);
         (st, serde_json::from_str(&txt).unwrap_or(Value::Null))
     }
 
-    async fn post_json(&self, path: &str, body: &Value) -> (u16, Value) {
-        let (st, txt) = self.send(Method::POST, path, Some(body)).await;
+    fn post_json(&self, path: &str, body: &Value) -> (u16, Value) {
+        let (st, txt) = self.send("POST", path, Some(body));
         (st, serde_json::from_str(&txt).unwrap_or(Value::Null))
     }
 
-    async fn delete_json(&self, path: &str) -> (u16, Value) {
-        let (st, txt) = self.send(Method::DELETE, path, None).await;
+    fn delete_json(&self, path: &str) -> (u16, Value) {
+        let (st, txt) = self.send("DELETE", path, None);
         (st, serde_json::from_str(&txt).unwrap_or(Value::Null))
     }
 }
 
-async fn spawn_test_server(svc: Arc<ResponsesService>) -> (TestHttp, tokio::task::JoinHandle<()>) {
-    let app = build_router(svc);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+fn spawn_test_server(svc: Arc<ResponsesService>) -> (TestHttp, ServerHandle) {
+    let handler = build_handler(svc);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let handle = spawn_server(listener, handler, ServerConfig::default()).unwrap();
+    let addr = handle.addr().to_string();
     (TestHttp { addr }, handle)
 }
 
@@ -370,8 +354,8 @@ fn parse_sse(raw: &str) -> Vec<(String, Value)> {
     out
 }
 
-#[tokio::test]
-async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
+#[test]
+fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
     let tmp = TempDir::new().unwrap();
     let tok = Qwen4Tokenizer::mini_byte();
     let cap = 320usize;
@@ -408,33 +392,29 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
             ..HarnessConfig::default()
         },
     );
-    let (http, srv_handle) = spawn_test_server(svc).await;
+    let (http, srv_handle) = spawn_test_server(svc);
 
     // /health advertises configured max_tool_output_tokens
-    let (st, health) = http.get_json("/health").await;
+    let (st, health) = http.get_json("/health");
     assert_eq!(st, 200);
     assert_eq!(health["max_tool_output_tokens"].as_u64(), Some(cap as u64));
 
     // Chat completions must be rejected (404)
-    let (st, _) = http
-        .post_json("/v1/chat/completions", &json!({"messages": []}))
-        .await;
+    let (st, _) = http.post_json("/v1/chat/completions", &json!({"messages": []}));
     assert_eq!(st, 404);
 
     // Turn 1 (SSE): reasoning + tool_call + chardx.metrics -> stays hot (no GDN_SAVE)
-    let (st, body_txt) = http
-        .send(
-            Method::POST,
-            "/v1/responses",
-            Some(&json!({
-                "model": "qwen4-test",
-                "instructions": "You are pi.",
-                "input": "list files",
-                "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}],
-                "stream": true
-            })),
-        )
-        .await;
+    let (st, body_txt) = http.send(
+        "POST",
+        "/v1/responses",
+        Some(&json!({
+            "model": "qwen4-test",
+            "instructions": "You are pi.",
+            "input": "list files",
+            "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+            "stream": true
+        })),
+    );
     assert_eq!(st, 200);
     let evs = parse_sse(&body_txt);
     let ev_names: Vec<&str> = evs.iter().map(|(n, _)| n.as_str()).collect();
@@ -468,17 +448,15 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
     big_out.push_str("EXIT_CODE=1");
 
     eng.clear_ops();
-    let (st, r2) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "previous_response_id": r1_id,
-                "input": [{"type": "function_call_output", "call_id": call_id, "output": big_out}],
-                "stream": false
-            }),
-        )
-        .await;
+    let (st, r2) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "previous_response_id": r1_id,
+            "input": [{"type": "function_call_output", "call_id": call_id, "output": big_out}],
+            "stream": false
+        }),
+    );
     assert_eq!(st, 200);
     assert_eq!(r2["status"], "completed");
     let r2_id = r2["id"].as_str().unwrap().to_string();
@@ -507,22 +485,18 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
 
     // Turn 3 (unrelated session switches slot 0 -> flushes hot r2 to disk, then cold-resume r2)
     eng.clear_ops();
-    let (st, _) = http
-        .post_json(
-            "/v1/responses",
-            &json!({"model": "qwen4-test", "input": "unrelated"}),
-        )
-        .await;
+    let (st, _) = http.post_json(
+        "/v1/responses",
+        &json!({"model": "qwen4-test", "input": "unrelated"}),
+    );
     assert_eq!(st, 200);
     assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(&r2_id))));
 
     eng.clear_ops();
-    let (st, r3) = http
-        .post_json(
-            "/v1/responses",
-            &json!({"model": "qwen4-test", "previous_response_id": r2_id, "input": "now explain"}),
-        )
-        .await;
+    let (st, r3) = http.post_json(
+        "/v1/responses",
+        &json!({"model": "qwen4-test", "previous_response_id": r2_id, "input": "now explain"}),
+    );
     assert_eq!(st, 200);
     assert_eq!(
         r3["usage"]["input_tokens_details"]["cached_tokens"],
@@ -532,20 +506,13 @@ async fn stateful_tool_loop_rewind_fork_cap_and_metrics() {
     assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
 
     // HEAD /v1/responses/{id} -> 200 for resumable, 404 for unknown
+    assert_eq!(http.send("HEAD", &format!("/v1/responses/{r2_id}"), None).0, 200);
     assert_eq!(
-        http.send(Method::HEAD, &format!("/v1/responses/{r2_id}"), None)
-            .await
-            .0,
-        200
-    );
-    assert_eq!(
-        http.send(Method::HEAD, "/v1/responses/resp_does_not_exist", None)
-            .await
-            .0,
+        http.send("HEAD", "/v1/responses/resp_does_not_exist", None).0,
         404
     );
 
-    srv_handle.abort();
+    srv_handle.stop();
     store.close();
 }
 
@@ -654,8 +621,8 @@ fn uncheckpointed_rewind_and_disk_quota() {
     store.close();
 }
 
-#[tokio::test]
-async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
+#[test]
+fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
     let tmp = TempDir::new().unwrap();
     let tok = Qwen4Tokenizer::mini_byte();
     let spawned: Arc<Mutex<Vec<Arc<FakeEngine>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -723,21 +690,26 @@ async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
             ..HarnessConfig::default()
         },
     );
-    let (http, srv_handle) = spawn_test_server(svc).await;
+    let (http, srv_handle) = spawn_test_server(svc);
 
-    // 1. Lazy start: not loaded yet, /health works with 0 spawns
-    let (st, h) = http.get_json("/health").await;
+    // 1. Lazy start: not loaded yet, /health works with 0 spawns, and Condvar SSE reports idle
+    let (st, h) = http.get_json("/health");
     assert_eq!(st, 200);
     assert_eq!(h["engine_loaded"], false);
     assert_eq!(spawned.lock().unwrap().len(), 0);
 
+    let prog_client = DaemonClient::new(&format!("http://{}/v1", http.addr)).unwrap();
+    let (ptx, prx) = mpsc::channel();
+    let prog_sub = prog_client.spawn_progress_subscriber(ptx);
+    let init_ev = prx.recv_timeout(Duration::from_secs(2)).expect("initial progress SSE");
+    assert!(!init_ev.loaded);
+    assert_eq!(init_ev.progress.state, "idle");
+
     // 2. Low RAM -> HTTP 507 with exact shortfall
-    let (st, err) = http
-        .post_json(
-            "/v1/engine/leases",
-            &json!({"client_id": "pi-1", "ttl_s": 60, "load": true}),
-        )
-        .await;
+    let (st, err) = http.post_json(
+        "/v1/engine/leases",
+        &json!({"client_id": "pi-1", "ttl_s": 60, "load": true}),
+    );
     assert_eq!(st, 507);
     assert_eq!(err["error"]["code"], "insufficient_memory");
     assert_eq!(err["error"]["details"]["shortfall_mib"], 6500);
@@ -745,12 +717,10 @@ async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
 
     // 3. Free RAM -> Retry succeeds & spawns engine once with load_progress == 100%
     *avail_mib.lock().unwrap() = 20000;
-    let (st, body) = http
-        .post_json(
-            "/v1/engine/leases",
-            &json!({"client_id": "pi-1", "ttl_s": 60, "load": true}),
-        )
-        .await;
+    let (st, body) = http.post_json(
+        "/v1/engine/leases",
+        &json!({"client_id": "pi-1", "ttl_s": 60, "load": true}),
+    );
     assert_eq!(st, 200);
     assert_eq!(body["loaded"], true);
     assert_eq!(body["active_leases"], 1);
@@ -758,77 +728,84 @@ async fn engine_leases_ram_preflight_load_progress_and_unload_resume() {
     assert_eq!(body["load_progress"]["percent"], 100.0);
     assert_eq!(spawned.lock().unwrap().len(), 1);
 
+    // Condvar progress SSE subscriber must receive the ready update promptly without polling
+    let mut saw_ready = false;
+    let prog_dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < prog_dl {
+        let rem = prog_dl.saturating_duration_since(Instant::now());
+        match prx.recv_timeout(rem) {
+            Ok(ev) if ev.loaded && ev.progress.state == "ready" => {
+                saw_ready = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_ready, "Condvar progress SSE did not emit ready transition");
+    prog_sub.stop();
+
     // Second client shares loaded engine (refcount = 2)
-    let (_, body) = http
-        .post_json(
-            "/v1/engine/leases",
-            &json!({"client_id": "pi-2", "ttl_s": 60, "load": true}),
-        )
-        .await;
+    let (_, body) = http.post_json(
+        "/v1/engine/leases",
+        &json!({"client_id": "pi-2", "ttl_s": 60, "load": true}),
+    );
     assert_eq!(body["active_leases"], 2);
     assert_eq!(spawned.lock().unwrap().len(), 1);
 
     // Run a turn so there is saved state on disk
-    let (_, r1) = http
-        .post_json(
-            "/v1/responses",
-            &json!({"model": "qwen4-test", "input": "hello"}),
-        )
-        .await;
+    let (_, r1) = http.post_json(
+        "/v1/responses",
+        &json!({"model": "qwen4-test", "input": "hello"}),
+    );
     let r1_id = r1["id"].as_str().unwrap().to_string();
 
     // Release pi-1 -> still loaded
-    let (_, body) = http.delete_json("/v1/engine/leases/pi-1").await;
+    let (_, body) = http.delete_json("/v1/engine/leases/pi-1");
     assert_eq!(body["active_leases"], 1);
     assert_eq!(body["loaded"], true);
 
     // Release pi-2 -> watchdog unloads after 0.15s grace
-    let _ = http.delete_json("/v1/engine/leases/pi-2").await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mgr.is_loaded() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = http.delete_json("/v1/engine/leases/pi-2");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while mgr.is_loaded() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(40));
     }
     assert!(!mgr.is_loaded());
 
     // Heartbeat-only renewal (`load: false`) after unload must NOT reload
-    let (_, body) = http
-        .post_json(
-            "/v1/engine/leases",
-            &json!({"client_id": "pi-1", "ttl_s": 60, "load": false}),
-        )
-        .await;
+    let (_, body) = http.post_json(
+        "/v1/engine/leases",
+        &json!({"client_id": "pi-1", "ttl_s": 60, "load": false}),
+    );
     assert_eq!(body["loaded"], false);
     assert_eq!(spawned.lock().unwrap().len(), 1);
 
     // Force load under low RAM succeeds
     *avail_mib.lock().unwrap() = 12000;
-    let (_, body) = http
-        .post_json(
-            "/v1/engine/leases",
-            &json!({"client_id": "pi-3", "ttl_s": 60, "load": true, "force": true}),
-        )
-        .await;
+    let (_, body) = http.post_json(
+        "/v1/engine/leases",
+        &json!({"client_id": "pi-3", "ttl_s": 60, "load": true, "force": true}),
+    );
     assert_eq!(body["loaded"], true);
     assert_eq!(spawned.lock().unwrap().len(), 2);
 
     // Resume r1 from disk into the new engine instance!
-    let (_, r2) = http
-        .post_json(
-            "/v1/responses",
-            &json!({"model": "qwen4-test", "previous_response_id": r1_id, "input": "follow up"}),
-        )
-        .await;
+    let (_, r2) = http.post_json(
+        "/v1/responses",
+        &json!({"model": "qwen4-test", "previous_response_id": r1_id, "input": "follow up"}),
+    );
     assert!(r2["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
     let last_ops = spawned.lock().unwrap().last().unwrap().ops();
     assert!(last_ops.iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
 
     // Manual POST /v1/engine/unload unloads immediately and clears leases
-    let (_, body) = http.post_json("/v1/engine/unload", &json!({})).await;
+    let (_, body) = http.post_json("/v1/engine/unload", &json!({}));
     assert_eq!(body["unloaded"], true);
     assert_eq!(body["status"]["loaded"], false);
     assert_eq!(body["status"]["active_leases"], 0);
 
-    srv_handle.abort();
+    srv_handle.stop();
     mgr.shutdown();
     store.close();
 }
@@ -931,8 +908,8 @@ done
     eng.close();
 }
 
-#[tokio::test]
-async fn all_four_core_tools_work_and_removed_tools_rejected() {
+#[test]
+fn all_four_core_tools_work_and_removed_tools_rejected() {
     let dir = TempDir::new().unwrap();
     let env = SessionToolEnv {
         session_id: "sess-1".into(),
@@ -947,8 +924,7 @@ async fn all_four_core_tools_work_and_removed_tools_rejected() {
         dir.path(),
         &env,
         None,
-    )
-    .await;
+    );
     assert!(!w.is_error);
     assert_eq!(w.as_text(), "Successfully wrote to sub/hello.txt");
 
@@ -958,8 +934,7 @@ async fn all_four_core_tools_work_and_removed_tools_rejected() {
         dir.path(),
         &env,
         None,
-    )
-    .await;
+    );
     assert!(!r.is_error);
     assert!(r.as_text().starts_with("line2\nneedle here"));
     assert!(r.as_text().contains("[2 more lines in file. Use offset=4 to continue.]"));
@@ -973,13 +948,12 @@ async fn all_four_core_tools_work_and_removed_tools_rejected() {
         dir.path(),
         &env,
         None,
-    )
-    .await;
+    );
     assert!(!e.is_error);
     assert_eq!(e.as_text(), "Successfully replaced 1 block(s) in sub/hello.txt.");
 
     for removed in ["grep", "find", "ls"] {
-        let res = execute_tool(removed, &json!({}), dir.path(), &env, None).await;
+        let res = execute_tool(removed, &json!({}), dir.path(), &env, None);
         assert!(res.is_error, "{removed} should be rejected");
         assert!(res.as_text().contains("not found"), "{removed}: {}", res.as_text());
     }
@@ -990,15 +964,14 @@ async fn all_four_core_tools_work_and_removed_tools_rejected() {
         dir.path(),
         &env,
         None,
-    )
-    .await;
+    );
     assert!(b.is_error);
     assert!(b.as_text().contains("qwen4-35b-a3b-compact"));
     assert!(b.as_text().contains("Command exited with code 7"));
 }
 
-#[tokio::test]
-async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
+#[test]
+fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
     let tmp = TempDir::new().unwrap();
     let tok = Qwen4Tokenizer::mini_byte();
 
@@ -1026,20 +999,19 @@ async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
     let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
     let svc = ResponsesService::new(eng, None, tok, store.clone(), HarnessConfig::default());
 
-    let (http, srv) = spawn_test_server(svc).await;
+    let (http, srv) = spawn_test_server(svc);
     let base_v1 = format!("http://{}/v1", http.addr);
 
     // Verify /v1/engine/progress SSE endpoint streams immediately with consistent {loaded, progress} envelope
     let client = DaemonClient::new(&base_v1).unwrap();
-    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+    let (ptx, prx) = mpsc::channel();
     let ph = client.spawn_progress_subscriber(ptx);
-    let first_prog = tokio::time::timeout(Duration::from_secs(2), prx.recv())
-        .await
-        .expect("progress sse recv")
-        .expect("progress event");
+    let first_prog = prx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("progress sse recv");
     assert!(first_prog.loaded);
     assert_eq!(first_prog.progress.state, "ready");
-    ph.abort();
+    ph.stop();
 
     let args = ChatArgs {
         url: base_v1,
@@ -1055,9 +1027,7 @@ async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
         heartbeat_ms: 20000,
     };
 
-    run_headless_print(args, "check repo".into())
-        .await
-        .expect("headless run succeeds");
+    run_headless_print(args, "check repo".into()).expect("headless run succeeds");
 
     assert!(!Path::new("/tmp/should_not_exist_chardx_test").exists());
     // Ephemeral -p run deletes its server-side conversation responses (while reusable prefix cache stays).
@@ -1073,7 +1043,7 @@ async fn headless_agent_loop_enforces_gate_and_uses_stateful_delta() {
         "ephemeral -p left branch/response files behind: {leftover_branch_files:?}"
     );
 
-    srv.abort();
+    srv.stop();
     store.close();
 }
 
@@ -1189,7 +1159,7 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
         }
     }
 
-    // 2. Low-RAM modal when unloaded
+    // 2. Low-RAM modal when unloaded (both model load and Vision encoder variants)
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     let low_ram = ActiveModal::LowRam {
         check: MemoryCheck {
@@ -1197,11 +1167,12 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
             mem_available_mib: 12000,
             swap_free_mib: 0,
             required_mib: 15155,
-            headroom_mib: 1536,
-            threshold_mib: 16691,
-            shortfall_mib: 4691,
+            headroom_mib: 512,
+            threshold_mib: 15667,
+            shortfall_mib: 3667,
             ok: false,
         },
+        for_vision: false,
         selected: 0,
     };
     terminal
@@ -1217,6 +1188,37 @@ fn tui_renders_top_context_bar_loading_tps_and_modals_across_widths() {
     assert!(!ram_text.contains("Model Weight Loading"));
     assert!(buffer_row_text(buf_ram, 0).contains("unloaded"));
     assert!(ram_text.contains("Load anyway (ignore RAM check)"));
+
+    let vision_low_ram = ActiveModal::LowRam {
+        check: MemoryCheck {
+            mem_total_mib: 27699,
+            mem_available_mib: 922,
+            swap_free_mib: 0,
+            required_mib: 892,
+            headroom_mib: 512,
+            threshold_mib: 1404,
+            shortfall_mib: 482,
+            ok: false,
+        },
+        for_vision: true,
+        selected: 1,
+    };
+    terminal
+        .draw(|f| {
+            let mut st = base_view(&idle_prog, &metrics, &idle_stream);
+            st.modal = Some(&vision_low_ram);
+            render_ui(f, &st);
+        })
+        .unwrap();
+    let vis_text: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(vis_text.contains("Insufficient RAM to load Vision encoder"));
+    assert!(vis_text.contains("Load Vision anyway"));
 
     // 3. Write-Approval modal
     let approve = ActiveModal::ApproveTool {
@@ -1363,7 +1365,7 @@ fn tui_startup_uses_reset_bg_zero_emojis_and_renders_help() {
 // bwrap sandbox & write-checking permission tests
 // ---------------------------------------------------------------------------
 
-static SANDBOX_ENV_LOCK: RwLock<()> = RwLock::const_new(());
+static SANDBOX_ENV_LOCK: RwLock<()> = RwLock::new(());
 
 struct EnvVarGuard {
     key: &'static str,
@@ -1402,9 +1404,9 @@ fn sandbox_test_env() -> SessionToolEnv {
     }
 }
 
-#[tokio::test]
-async fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
-    let _write_guard = SANDBOX_ENV_LOCK.write().await;
+#[test]
+fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
+    let _write_guard = SANDBOX_ENV_LOCK.write().unwrap();
     let _bin_guard = EnvVarGuard::set("CHARDX_BWRAP_BIN", "/nonexistent/chardx-missing-bwrap");
 
     let dir = TempDir::new().unwrap();
@@ -1412,7 +1414,7 @@ async fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
     let marker = dir.path().join("must_not_exist.txt");
     let args = json!({ "command": format!("echo nope > {}", marker.display()) });
 
-    match probe_bash(&args, dir.path(), &env, None).await {
+    match probe_bash(&args, dir.path(), &env, None) {
         SandboxProbe::Unavailable(msg) => {
             assert!(msg.contains("bwrap"), "unexpected unavailable msg: {msg}");
         }
@@ -1429,9 +1431,8 @@ async fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
         false,
         false,
         None,
-        |_| async { panic!("approval callback must not run when has_ui=false") },
-    )
-    .await;
+        |_| panic!("approval callback must not run when has_ui=false"),
+    );
     assert!(blocked.is_error);
     assert!(
         blocked
@@ -1453,12 +1454,11 @@ async fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
         false,
         true,
         None,
-        move |prompt| async move {
+        move |prompt| {
             *sp.lock().unwrap() = Some(prompt);
             false
         },
-    )
-    .await;
+    );
     assert!(denied.is_error);
     assert_eq!(denied.as_text(), "User denied bash execution.");
     assert!(!marker.exists());
@@ -1474,16 +1474,15 @@ async fn unavailable_bwrap_fails_closed_headless_and_prompts_interactive() {
         false,
         true,
         None,
-        |_| async { true },
-    )
-    .await;
+        |_| true,
+    );
     assert!(!approved.is_error, "{}", approved.as_text());
     assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "nope");
 }
 
-#[tokio::test]
-async fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
-    let _write_guard = SANDBOX_ENV_LOCK.write().await;
+#[test]
+fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
+    let _write_guard = SANDBOX_ENV_LOCK.write().unwrap();
     let dir = TempDir::new().unwrap();
     let env = sandbox_test_env();
 
@@ -1497,7 +1496,7 @@ async fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
         let _bin_guard = EnvVarGuard::set("CHARDX_BWRAP_BIN", fake_bin);
         let args = json!({ "command": "echo should_not_run" });
 
-        match probe_bash(&args, dir.path(), &env, None).await {
+        match probe_bash(&args, dir.path(), &env, None) {
             SandboxProbe::Unavailable(msg) => {
                 assert!(
                     msg.contains("bwrap failed before launching command"),
@@ -1515,9 +1514,8 @@ async fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
             false,
             false,
             None,
-            |_| async { false },
-        )
-        .await;
+            |_| false,
+        );
         assert!(blocked.is_error);
         assert!(blocked.as_text().contains("Blocked bash: sandbox unavailable"));
     }
@@ -1533,9 +1531,8 @@ async fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
             false,
             false,
             None,
-            |_| async { false },
-        )
-        .await;
+            |_| false,
+        );
         assert!(blocked.is_error);
         assert_eq!(
             blocked.as_text(),
@@ -1544,9 +1541,9 @@ async fn bwrap_failing_before_info_fd_and_sandbox_disabled_env() {
     }
 }
 
-#[tokio::test]
-async fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
-    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+#[test]
+fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().unwrap();
     if !bwrap_available() {
         return;
     }
@@ -1581,15 +1578,14 @@ async fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
         false,
         false,
         None,
-        |_| async { panic!("read-only bash must not request approval") },
-    )
-    .await;
+        |_| panic!("read-only bash must not request approval"),
+    );
     assert!(!res.is_error, "{}", res.as_text());
     let text = res.as_text();
     assert!(text.contains("hello.txt") && text.contains("beta") && text.contains("model=qwen4-35b-a3b-compact"));
 
     // 2. Heredoc (creates and unlinks a temp file in /tmp inside sandbox)
-    match probe_bash(&json!({ "command": "cat <<EOF\nheredoc-ok\nEOF" }), dir.path(), &env, None).await {
+    match probe_bash(&json!({ "command": "cat <<EOF\nheredoc-ok\nEOF" }), dir.path(), &env, None) {
         SandboxProbe::Completed(obs) => {
             assert!(obs.is_read_only(), "unexpected writes: {:?}", obs.writes);
             assert!(!obs.result.is_error);
@@ -1600,7 +1596,7 @@ async fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
 
     // 3. git status in fresh repo AND in workspace repo
     if git_ok {
-        match probe_bash(&json!({ "command": "git status --short" }), dir.path(), &env, None).await {
+        match probe_bash(&json!({ "command": "git status --short" }), dir.path(), &env, None) {
             SandboxProbe::Completed(obs) => {
                 assert!(obs.is_read_only(), "git status wrote: {:?}", obs.writes);
                 assert!(!obs.result.is_error);
@@ -1610,7 +1606,7 @@ async fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
     }
     let repo_cwd = std::env::current_dir().unwrap();
     if repo_cwd.join(".git").exists() {
-        match probe_bash(&json!({ "command": "git status -sb" }), &repo_cwd, &env, None).await {
+        match probe_bash(&json!({ "command": "git status -sb" }), &repo_cwd, &env, None) {
             SandboxProbe::Completed(obs) => {
                 assert!(obs.is_read_only(), "repo git status wrote: {:?}", obs.writes);
                 assert!(!obs.result.is_error, "{}", obs.result.as_text());
@@ -1628,16 +1624,15 @@ async fn readonly_bash_commands_pass_sandbox_and_auto_allow_headless() {
         false,
         false,
         None,
-        |_| async { panic!("read-only non-zero bash must not request approval") },
-    )
-    .await;
+        |_| panic!("read-only non-zero bash must not request approval"),
+    );
     assert!(grep_res.is_error);
     assert!(grep_res.as_text().contains("Command exited with code 1"));
 }
 
-#[tokio::test]
-async fn writing_bash_commands_detect_exact_changes_and_leave_host_untouched() {
-    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+#[test]
+fn writing_bash_commands_detect_exact_changes_and_leave_host_untouched() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().unwrap();
     if !bwrap_available() {
         return;
     }
@@ -1708,7 +1703,7 @@ async fn writing_bash_commands_detect_exact_changes_and_leave_host_untouched() {
     ];
 
     for (cmd, expected) in cases {
-        match probe_bash(&json!({ "command": cmd }), dir.path(), &env, None).await {
+        match probe_bash(&json!({ "command": cmd }), dir.path(), &env, None) {
             SandboxProbe::Completed(obs) => {
                 assert!(!obs.is_read_only(), "expected writes for {cmd:?}");
                 assert_eq!(obs.writes, expected, "cmd={cmd:?}");
@@ -1737,18 +1732,17 @@ async fn writing_bash_commands_detect_exact_changes_and_leave_host_untouched() {
         false,
         false,
         None,
-        |_| async { panic!("must not prompt headless") },
-    )
-    .await;
+        |_| panic!("must not prompt headless"),
+    );
     assert!(blocked.is_error);
     assert!(blocked.as_text().contains("Blocked bash:"));
     assert!(blocked.as_text().contains("+ blocked.txt"));
     assert!(!canon_dir.join("blocked.txt").exists());
 }
 
-#[tokio::test]
-async fn sandbox_abort_ro_network_and_interactive_approval() {
-    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+#[test]
+fn sandbox_abort_ro_network_and_interactive_approval() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().unwrap();
     if !bwrap_available() {
         return;
     }
@@ -1757,14 +1751,14 @@ async fn sandbox_abort_ro_network_and_interactive_approval() {
     let env = sandbox_test_env();
 
     // 1. RO system path write & network isolation detection
-    match probe_bash(&json!({ "command": "touch /etc/chardx_ro_probe_should_fail" }), dir.path(), &env, None).await {
+    match probe_bash(&json!({ "command": "touch /etc/chardx_ro_probe_should_fail" }), dir.path(), &env, None) {
         SandboxProbe::Completed(obs) => {
             assert!(obs.ro_write_blocked && !obs.is_read_only());
             assert!(obs.format_summary().contains("Read-only file system"));
         }
         other => panic!("expected Completed, got {other:?}"),
     }
-    match probe_bash(&json!({ "command": "exec 3<>/dev/tcp/1.1.1.1/80" }), dir.path(), &env, None).await {
+    match probe_bash(&json!({ "command": "exec 3<>/dev/tcp/1.1.1.1/80" }), dir.path(), &env, None) {
         SandboxProbe::Completed(obs) => {
             assert!(obs.network_blocked && !obs.is_read_only());
             assert!(obs.format_summary().contains("network access"));
@@ -1775,9 +1769,9 @@ async fn sandbox_abort_ro_network_and_interactive_approval() {
     // 2. Abort during probe returns aborted without prompting
     let abort = Arc::new(AtomicBool::new(false));
     let ab_bg = Arc::clone(&abort);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        ab_bg.store(true, Ordering::Relaxed);
+    let ab_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        ab_bg.store(true, Ordering::Release);
     });
     let aborted = execute_tool_with_gate(
         "bash",
@@ -1787,9 +1781,9 @@ async fn sandbox_abort_ro_network_and_interactive_approval() {
         false,
         true,
         Some(&abort),
-        |_| async { panic!("aborted probe must not trigger approval modal") },
-    )
-    .await;
+        |_| panic!("aborted probe must not trigger approval modal"),
+    );
+    ab_thread.join().unwrap();
     assert!(aborted.is_error && aborted.as_text().contains("Command aborted"));
 
     // 3. Interactive mode: read-only skips modal; deny leaves host untouched; approve executes on host
@@ -1804,12 +1798,11 @@ async fn sandbox_abort_ro_network_and_interactive_approval() {
         false,
         true,
         None,
-        move |_| async move {
+        move |_| {
             pf.store(true, Ordering::SeqCst);
             true
         },
-    )
-    .await;
+    );
     assert!(!ro.is_error && ro.as_text().trim() == "no-modal-needed" && !prompted.load(Ordering::SeqCst));
 
     let captured_prompt = Arc::new(Mutex::new(None));
@@ -1822,12 +1815,11 @@ async fn sandbox_abort_ro_network_and_interactive_approval() {
         false,
         true,
         None,
-        move |prompt| async move {
+        move |prompt| {
             *cp.lock().unwrap() = Some(prompt);
             false
         },
-    )
-    .await;
+    );
     assert!(denied.is_error && denied.as_text() == "User denied bash execution." && !target.exists());
     let prompt = captured_prompt.lock().unwrap().clone().expect("approval prompt");
     assert_eq!(prompt.title, "Approve bash command");
@@ -1841,16 +1833,15 @@ async fn sandbox_abort_ro_network_and_interactive_approval() {
         false,
         true,
         None,
-        |_| async { true },
-    )
-    .await;
+        |_| true,
+    );
     assert!(!approved.is_error, "{}", approved.as_text());
     assert_eq!(fs::read_to_string(&target).unwrap().trim(), "hello");
 }
 
-#[tokio::test]
-async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash() {
-    let _read_guard = SANDBOX_ENV_LOCK.read().await;
+#[test]
+fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash() {
+    let _read_guard = SANDBOX_ENV_LOCK.read().unwrap();
     if !bwrap_available() {
         return;
     }
@@ -1883,7 +1874,7 @@ async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash()
     let eng = FakeEngine::new(tok.clone(), vec![t1, t2]);
     let store = Arc::new(StateStore::new(tmp.path(), eng.clone(), 1.0, 4096).unwrap());
     let svc = ResponsesService::new(eng.clone(), None, tok.clone(), store.clone(), HarnessConfig::default());
-    let (http, srv) = spawn_test_server(svc).await;
+    let (http, srv) = spawn_test_server(svc);
 
     let args = ChatArgs {
         url: format!("http://{}/v1", http.addr),
@@ -1899,9 +1890,7 @@ async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash()
         heartbeat_ms: 20000,
     };
 
-    run_headless_print(args, "run sandboxed bash".into())
-        .await
-        .expect("headless run succeeds");
+    run_headless_print(args, "run sandboxed bash".into()).expect("headless run succeeds");
 
     assert!(!forbidden_file.exists(), "writing bash leaked to host!");
     let full_decoded = tok.decode(&eng.tokens(), false);
@@ -1912,7 +1901,7 @@ async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash()
         "missing blocked writing bash notice"
     );
 
-    srv.abort();
+    srv.stop();
     store.close();
 }
 
@@ -1920,8 +1909,8 @@ async fn headless_agent_loop_auto_allows_readonly_bash_and_blocks_writing_bash()
 // System-prompt/tools KV+GDN prefix cache & chardx resume tests
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
+#[test]
+fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
     let tmp = TempDir::new().unwrap();
     let tok = Qwen4Tokenizer::mini_byte();
     let eng = FakeEngine::new_with_fingerprint(tok.clone(), "model_fp_v1", vec![]);
@@ -1936,7 +1925,7 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
             ..HarnessConfig::default()
         },
     );
-    let (http, srv) = spawn_test_server(svc).await;
+    let (http, srv) = spawn_test_server(svc);
 
     let tools = json!([
         {"type": "function", "name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
@@ -1959,20 +1948,18 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
 
     // 1. Fresh session 1 -> Turn 1 is prefix MISS (cached_tokens == 0), saves prefixes/<hash>.{kv,gdn}
     eng.clear_ops();
-    let (st, s1_t1) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "input": [
-                    {"role": "developer", "content": sys_prompt},
-                    {"role": "user", "content": "First question"}
-                ],
-                "tools": tools,
-                "reasoning": {"effort": "high"}
-            }),
-        )
-        .await;
+    let (st, s1_t1) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "input": [
+                {"role": "developer", "content": sys_prompt},
+                {"role": "user", "content": "First question"}
+            ],
+            "tools": tools,
+            "reasoning": {"effort": "high"}
+        }),
+    );
     assert_eq!(st, 200);
     assert_eq!(s1_t1["usage"]["input_tokens_details"]["cached_tokens"], 0);
     let prefix_kv = tmp.path().join("prefixes").join(format!("{expected_hash}.kv"));
@@ -1983,20 +1970,18 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
 
     // 2. Fresh session 2 (same system prompt + tools + effort, different user message) -> prefix HIT!
     eng.clear_ops();
-    let (st, s2_t1) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "input": [
-                    {"role": "developer", "content": sys_prompt},
-                    {"role": "user", "content": "Short ping"}
-                ],
-                "tools": tools,
-                "reasoning": {"effort": "high"}
-            }),
-        )
-        .await;
+    let (st, s2_t1) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "input": [
+                {"role": "developer", "content": sys_prompt},
+                {"role": "user", "content": "Short ping"}
+            ],
+            "tools": tools,
+            "reasoning": {"effort": "high"}
+        }),
+    );
     assert_eq!(st, 200);
     let s2_t1_id = s2_t1["id"].as_str().unwrap().to_string();
     assert_eq!(
@@ -2020,16 +2005,14 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
 
     // 3. Continuing Turn 2 (hot) + cold-resuming Turn 3 after unrelated session keeps shared prefix immutable.
     eng.clear_ops();
-    let (st, s2_t2) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "previous_response_id": s2_t1_id,
-                "input": "Follow up turn 2"
-            }),
-        )
-        .await;
+    let (st, s2_t2) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "previous_response_id": s2_t1_id,
+            "input": "Follow up turn 2"
+        }),
+    );
     assert_eq!(st, 200);
     let s2_t2_id = s2_t2["id"].as_str().unwrap().to_string();
     assert_eq!(s2_t2["usage"]["input_tokens_details"]["cached_tokens"], s2_t1["metadata"]["slot_pos"]);
@@ -2037,35 +2020,31 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
 
     // Fresh session 3 with DIFFERENT effort ("low") -> prefix MISS
     eng.clear_ops();
-    let (st, s3_t1) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "input": [
-                    {"role": "developer", "content": sys_prompt},
-                    {"role": "user", "content": "Different effort"}
-                ],
-                "tools": tools,
-                "reasoning": {"effort": "low"}
-            }),
-        )
-        .await;
+    let (st, s3_t1) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "input": [
+                {"role": "developer", "content": sys_prompt},
+                {"role": "user", "content": "Different effort"}
+            ],
+            "tools": tools,
+            "reasoning": {"effort": "low"}
+        }),
+    );
     assert_eq!(st, 200);
     assert_eq!(s3_t1["usage"]["input_tokens_details"]["cached_tokens"], 0);
 
     // Cold-resume s2_t2 from disk after s3 overwrote slot 0
     eng.clear_ops();
-    let (st, s2_t3) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "previous_response_id": s2_t2_id,
-                "input": "Cold resumed turn 3"
-            }),
-        )
-        .await;
+    let (st, s2_t3) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "previous_response_id": s2_t2_id,
+            "input": "Cold resumed turn 3"
+        }),
+    );
     assert_eq!(st, 200);
     assert_eq!(s2_t3["usage"]["input_tokens_details"]["cached_tokens"], s2_t2["metadata"]["slot_pos"]);
     assert!(eng.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
@@ -2082,7 +2061,7 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
         "tools": tools,
         "reasoning": {"effort": "high"}
     });
-    let (st, w1) = http.post_json("/v1/responses/warmup", &warm_body).await;
+    let (st, w1) = http.post_json("/v1/responses/warmup", &warm_body);
     assert_eq!(st, 200);
     assert_eq!(w1["status"], "warm");
     assert_eq!(w1["cached"], false);
@@ -2090,26 +2069,24 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
     assert!(warm_prefix_tokens > 100);
 
     eng.clear_ops();
-    let (st, w2) = http.post_json("/v1/responses/warmup", &warm_body).await;
+    let (st, w2) = http.post_json("/v1/responses/warmup", &warm_body);
     assert_eq!(st, 200);
     assert_eq!(w2["cached"], true);
     assert!(eng.ops().is_empty());
 
     eng.clear_ops();
-    let (st, hot_t1) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "model": "qwen4-test",
-                "input": [
-                    {"role": "developer", "content": warm_prompt},
-                    {"role": "user", "content": "Hi"}
-                ],
-                "tools": tools,
-                "reasoning": {"effort": "high"}
-            }),
-        )
-        .await;
+    let (st, hot_t1) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "input": [
+                {"role": "developer", "content": warm_prompt},
+                {"role": "user", "content": "Hi"}
+            ],
+            "tools": tools,
+            "reasoning": {"effort": "high"}
+        }),
+    );
     assert_eq!(st, 200);
     assert_eq!(hot_t1["usage"]["input_tokens_details"]["cached_tokens"].as_u64(), Some(warm_prefix_tokens));
     let hot_ops = eng.ops();
@@ -2124,7 +2101,7 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
     assert_eq!(hot_prefills.len(), 1);
     assert!(hot_prefills[0] < 30);
 
-    srv.abort();
+    srv.stop();
     store.close();
 
     // 5. Changing model_fingerprint purges stale prefix files on StateStore open.
@@ -2134,8 +2111,8 @@ async fn prefix_cache_miss_hit_invalidation_warmup_and_turn2_resume() {
     store_v2.close();
 }
 
-#[tokio::test]
-async fn warmup_skips_cleanly_when_engine_not_loaded() {
+#[test]
+fn warmup_skips_cleanly_when_engine_not_loaded() {
     let tmp = TempDir::new().unwrap();
     let tok = Qwen4Tokenizer::mini_byte();
     let spawns = Arc::new(Mutex::new(0usize));
@@ -2167,23 +2144,24 @@ async fn warmup_skips_cleanly_when_engine_not_loaded() {
 
     let store = Arc::new(StateStore::new(tmp.path(), mgr.clone(), 1.0, 4096).unwrap());
     let svc = ResponsesService::new(mgr.clone(), Some(mgr.clone()), tok, store.clone(), HarnessConfig::default());
-    let (http, srv) = spawn_test_server(svc).await;
+    let (http, srv) = spawn_test_server(svc);
 
-    let (st, body) = http
-        .post_json("/v1/responses/warmup", &json!({"input": [{"role": "developer", "content": "sys"}]}))
-        .await;
+    let (st, body) = http.post_json(
+        "/v1/responses/warmup",
+        &json!({"input": [{"role": "developer", "content": "sys"}]}),
+    );
     assert_eq!(st, 200);
     assert_eq!(body["status"], "skipped");
     assert_eq!(body["reason"], "engine_not_loaded");
     assert_eq!(*spawns.lock().unwrap(), 0);
 
-    srv.abort();
+    srv.stop();
     mgr.shutdown();
     store.close();
 }
 
-#[tokio::test]
-async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
+#[test]
+fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
     let tmp = TempDir::new().unwrap();
     let sessions_dir = tmp.path().join("sessions");
     let cache_dir = tmp.path().join("cache");
@@ -2208,7 +2186,7 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
             ..HarnessConfig::default()
         },
     );
-    let (http1, srv1) = spawn_test_server(svc1).await;
+    let (http1, srv1) = spawn_test_server(svc1);
     let client1 = DaemonClient::new(&format!("http://{}/v1", http1.addr)).unwrap();
 
     let mut sess = SessionState::new(
@@ -2219,17 +2197,17 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
         sys_prompt.into(),
         tools.clone(),
     );
-    let warm_res = client1.warmup_prefix(&sess.build_warmup_payload()).await.unwrap();
+    let warm_res = client1.warmup_prefix(&sess.build_warmup_payload()).unwrap();
     assert_eq!(warm_res["status"], "warm");
     let warm_prefix_tokens = warm_res["prefix_tokens"].as_u64().unwrap();
 
     eng1.clear_ops();
     sess.entries.push(SessionEntry::User { text: "Explain state store".into() });
     let payload1 = sess.build_request_payload(None);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    client1.stream_response(&payload1, tx, Arc::new(AtomicBool::new(false))).await.unwrap();
+    let (tx, rx) = mpsc::channel();
+    client1.stream_response(&payload1, tx, &CancelToken::new()).unwrap();
     let (mut r1_id, mut r1_cached, mut r1_text) = (None, 0u64, String::new());
-    while let Some(ev) = rx.recv().await {
+    for ev in rx {
         match ev {
             ResponseStreamEvent::TextDelta(d) => r1_text.push_str(&d),
             ResponseStreamEvent::Completed(resp) => {
@@ -2274,7 +2252,7 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
     assert_eq!(reloaded.latest_response_id.as_deref(), Some(r1_id.as_str()));
 
     // Simulate daemon restart on same cache_dir -> HEAD returns true -> cold-loads KV+GDN!
-    srv1.abort();
+    srv1.stop();
     store1.close();
 
     let eng2 = FakeEngine::new_with_fingerprint(tok.clone(), "resume_fp", vec![]);
@@ -2289,7 +2267,7 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
             ..HarnessConfig::default()
         },
     );
-    let (http2, srv2) = spawn_test_server(svc2).await;
+    let (http2, srv2) = spawn_test_server(svc2);
     let client2 = DaemonClient::new(&format!("http://{}/v1", http2.addr)).unwrap();
 
     let mut resumed = SessionState::from_saved(
@@ -2301,14 +2279,14 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
         tools,
     );
     assert_eq!(resumed.latest_response_id(), Some(r1_id.as_str()));
-    assert!(client2.head_response_resumable(&r1_id).await);
+    assert!(client2.head_response_resumable(&r1_id));
 
     resumed.entries.push(SessionEntry::User { text: "Continue after restart".into() });
     let delta_payload = resumed.build_request_payload(Some(&r1_id));
-    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
-    client2.stream_response(&delta_payload, tx2, Arc::new(AtomicBool::new(false))).await.unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    client2.stream_response(&delta_payload, tx2, &CancelToken::new()).unwrap();
     let mut r2 = Value::Null;
-    while let Some(ev) = rx2.recv().await {
+    for ev in rx2 {
         if let ResponseStreamEvent::Completed(resp) = ev {
             r2 = resp;
         }
@@ -2319,9 +2297,9 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
     assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
 
     // Delete responses -> HEAD returns false -> graceful full replay STILL hits system prefix cache!
-    assert_eq!(http2.delete_json(&format!("/v1/responses/{r2_id}")).await.0, 200);
-    assert_eq!(http2.delete_json(&format!("/v1/responses/{r1_id}")).await.0, 200);
-    assert!(!client2.head_response_resumable(&r2_id).await);
+    assert_eq!(http2.delete_json(&format!("/v1/responses/{r2_id}")).0, 200);
+    assert_eq!(http2.delete_json(&format!("/v1/responses/{r1_id}")).0, 200);
+    assert!(!client2.head_response_resumable(&r2_id));
 
     resumed.entries.push(SessionEntry::Assistant {
         response_id: Some(r2_id),
@@ -2334,10 +2312,10 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
 
     eng2.clear_ops();
     let replay_payload = resumed.build_request_payload(None);
-    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
-    client2.stream_response(&replay_payload, tx3, Arc::new(AtomicBool::new(false))).await.unwrap();
+    let (tx3, rx3) = mpsc::channel();
+    client2.stream_response(&replay_payload, tx3, &CancelToken::new()).unwrap();
     let mut r3 = Value::Null;
-    while let Some(ev) = rx3.recv().await {
+    for ev in rx3 {
         if let ResponseStreamEvent::Completed(resp) = ev {
             r3 = resp;
         }
@@ -2346,7 +2324,7 @@ async fn session_persistence_and_resume_roundtrip_cached_and_evicted_replay() {
     assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::KvLoad(_, _))));
     assert!(eng2.ops().iter().any(|op| matches!(op, FakeOp::GdnLoad(_, _))));
 
-    srv2.abort();
+    srv2.stop();
     store2.close();
 }
 
@@ -2417,8 +2395,8 @@ fn prefix_cache_respects_lru_disk_quota_and_cli_parses_resume() {
     }
 }
 
-#[tokio::test]
-async fn phase_dependent_sampling_defaults_overrides_and_think_detection() {
+#[test]
+fn phase_dependent_sampling_defaults_overrides_and_think_detection() {
     let tmp = TempDir::new().unwrap();
     let tok = Qwen4Tokenizer::mini_byte();
     let eng = FakeEngine::new(tok.clone(), vec![]);
@@ -2430,72 +2408,62 @@ async fn phase_dependent_sampling_defaults_overrides_and_think_detection() {
         store,
         HarnessConfig::default(),
     );
-    let (http, srv_handle) = spawn_test_server(svc).await;
+    let (http, srv_handle) = spawn_test_server(svc);
 
     // 1. Thinking ON (default effort=high, no explicit temperature):
     //    temp=1.0, top_p=0.95, top_k=20, post_temp=0.3, dynamic think IDs, in_think=true
-    let (st, _) = http
-        .post_json(
-            "/v1/responses",
-            &json!({ "input": "plan this", "stream": false }),
-        )
-        .await;
+    let (st, _) = http.post_json(
+        "/v1/responses",
+        &json!({ "input": "plan this", "stream": false }),
+    );
     assert_eq!(st, 200);
 
     // 2. Thinking OFF via reasoning.effort="off": temp=0.7, top_p=0.80, top_k=20, no post_temp
-    let (st, _) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "input": "quick answer",
-                "reasoning": { "effort": "off" },
-                "stream": false
-            }),
-        )
-        .await;
+    let (st, _) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "input": "quick answer",
+            "reasoning": { "effort": "off" },
+            "stream": false
+        }),
+    );
     assert_eq!(st, 200);
 
     // 3. Thinking OFF via thinking=false: temp=0.7, top_p=0.80, top_k=20, no post_temp
-    let (st, _) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "input": "quick answer 2",
-                "thinking": false,
-                "stream": false
-            }),
-        )
-        .await;
+    let (st, _) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "input": "quick answer 2",
+            "thinking": false,
+            "stream": false
+        }),
+    );
     assert_eq!(st, 200);
 
     // 4. Explicit caller temperature override (thinking ON): forward untouched & disable post_temp
-    let (st, _) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "input": "deterministic",
-                "temperature": 0.4,
-                "stream": false
-            }),
-        )
-        .await;
+    let (st, _) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "input": "deterministic",
+            "temperature": 0.4,
+            "stream": false
+        }),
+    );
     assert_eq!(st, 200);
 
     // 5. Explicit caller top_p with thinking OFF preserves temp=0.7 default and uses caller top_p
-    let (st, _) = http
-        .post_json(
-            "/v1/responses",
-            &json!({
-                "input": "custom top_p",
-                "reasoning": { "effort": "none" },
-                "top_p": 0.9,
-                "stream": false
-            }),
-        )
-        .await;
+    let (st, _) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "input": "custom top_p",
+            "reasoning": { "effort": "none" },
+            "top_p": 0.9,
+            "stream": false
+        }),
+    );
     assert_eq!(st, 200);
 
-    srv_handle.abort();
+    srv_handle.stop();
 
     let opts = eng.decode_opts();
     assert_eq!(opts.len(), 5);
@@ -2596,4 +2564,515 @@ fn cancelled_turn_is_not_committed_and_writes_no_gdn() {
     assert!(store.hot_response_id().is_none());
     assert!(!eng.ops().iter().any(|op| matches!(op, FakeOp::GdnSave(n, _) if n.contains(rid))));
     store.close();
+}
+
+#[test]
+fn vision_ram_gate_returns_507_on_images_and_allows_force_vision_override() {
+    struct ImageTrackingEngine {
+        inner: Arc<FakeEngine>,
+        prefill_images: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl EngineClient for ImageTrackingEngine {
+        fn info(&self) -> EngineInfo {
+            self.inner.info()
+        }
+        fn model_fingerprint(&self) -> &str {
+            self.inner.model_fingerprint()
+        }
+        fn prefill(
+            &self,
+            slot: usize,
+            ids: &[u32],
+            images: &[String],
+            on_progress: Option<&mut dyn FnMut(PrefillProgress)>,
+            abort: Option<&Arc<AtomicBool>>,
+        ) -> Result<PrefillResult, EngineError> {
+            self.prefill_images.lock().unwrap().push(images.to_vec());
+            self.inner.prefill(slot, ids, images, on_progress, abort)
+        }
+        fn decode(
+            &self,
+            slot: usize,
+            max_new: usize,
+            opts: &DecodeOptions,
+            on_token: Option<&mut dyn FnMut(u32)>,
+            abort: Option<&Arc<AtomicBool>>,
+        ) -> Result<DecodeResult, EngineError> {
+            self.inner.decode(slot, max_new, opts, on_token, abort)
+        }
+        fn slot_reset(&self, slot: usize) -> Result<(), EngineError> {
+            self.inner.slot_reset(slot)
+        }
+        fn gdn_save(&self, slot: usize, path: &Path) -> Result<(), EngineError> {
+            self.inner.gdn_save(slot, path)
+        }
+        fn gdn_load(&self, slot: usize, path: &Path) -> Result<(), EngineError> {
+            self.inner.gdn_load(slot, path)
+        }
+        fn kv_save(&self, slot: usize, path: &Path, from_page: usize) -> Result<usize, EngineError> {
+            self.inner.kv_save(slot, path, from_page)
+        }
+        fn kv_load(&self, slot: usize, path: &Path, pages: isize) -> Result<(), EngineError> {
+            self.inner.kv_load(slot, path, pages)
+        }
+        fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
+            self.inner.mem_stats()
+        }
+        fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
+            self.inner.vision_status()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let vision_file = tmp.path().join("Qwen4-35B-A3B-Vision.strata");
+    fs::File::create(&vision_file)
+        .unwrap()
+        .set_len(893_190_144)
+        .unwrap();
+
+    let tok = Qwen4Tokenizer::mini_byte();
+    let tracker = Arc::new(ImageTrackingEngine {
+        inner: FakeEngine::new(tok.clone(), vec![]),
+        prefill_images: Mutex::new(Vec::new()),
+    });
+    let tracker_f = Arc::clone(&tracker);
+    let avail_mib = Arc::new(Mutex::new(20_000u64));
+    let avail_r = Arc::clone(&avail_mib);
+
+    let mut cfg = EngineLaunchConfig::new("fake", "/nonexistent/model.strata");
+    cfg.vision_path = Some(vision_file);
+
+    // Default ram_headroom_mib == 512 -> Vision threshold = 851 + 41 + 512 = 1404 MiB
+    let mgr = EngineManager::new(
+        cfg,
+        EngineManagerOptions {
+            required_ram_mib: 15_155,
+            engine_factory: Some(Arc::new(move |_, _| {
+                Ok(Arc::clone(&tracker_f) as Arc<dyn EngineClient>)
+            })),
+            meminfo_reader: Some(Arc::new(move || {
+                HashMap::from([
+                    ("MemTotal".to_string(), 27_698u64),
+                    ("MemAvailable".to_string(), *avail_r.lock().unwrap()),
+                    ("SwapFree".to_string(), 0u64),
+                ])
+            })),
+            ..EngineManagerOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(mgr.ram_headroom_mib, 512);
+    mgr.ensure_loaded(false, "test_init").unwrap();
+
+    let store = Arc::new(StateStore::new(tmp.path(), mgr.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(
+        mgr.clone(),
+        Some(mgr.clone()),
+        tok,
+        store.clone(),
+        HarnessConfig {
+            model_id: "qwen4-test".into(),
+            ..HarnessConfig::default()
+        },
+    );
+    let (http, srv) = spawn_test_server(svc);
+    let client = DaemonClient::new(&format!("http://{}/v1", http.addr)).unwrap();
+
+    // Drop available RAM below Vision threshold (1404 MiB): 900 MiB free -> 504 MiB shortfall
+    *avail_mib.lock().unwrap() = 900;
+
+    // 1. Text-only request still succeeds (no images -> Vision gate bypassed)
+    let (st, text_resp) = http.post_json(
+        "/v1/responses",
+        &json!({ "model": "qwen4-test", "input": "hello text only", "stream": false }),
+    );
+    assert_eq!(st, 200);
+    let prev_id = text_resp["id"].as_str().unwrap().to_string();
+    let prefills_after_text = tracker.prefill_images.lock().unwrap().len();
+
+    // Minimal valid 1x1 PNG data URL
+    let png_b64 = chardx::util::base64_encode(b"\x89PNG\r\n\x1a\nFAKEPNG");
+    let img_url = format!("data:image/png;base64,{png_b64}");
+
+    // 2. Non-streaming user image request -> HTTP 507 insufficient_memory (scope: vision)
+    let (st, err_body) = http.post_json(
+        "/v1/responses",
+        &json!({
+            "model": "qwen4-test",
+            "input": [{
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "describe" },
+                    { "type": "input_image", "image_url": img_url }
+                ]
+            }],
+            "stream": false
+        }),
+    );
+    assert_eq!(st, 507);
+    assert_eq!(err_body["error"]["code"], "insufficient_memory");
+    assert_eq!(err_body["error"]["scope"], "vision");
+    assert_eq!(err_body["error"]["memory"]["required_mib"], 892);
+    assert_eq!(err_body["error"]["memory"]["headroom_mib"], 512);
+    assert_eq!(err_body["error"]["memory"]["threshold_mib"], 1404);
+    assert_eq!(err_body["error"]["memory"]["shortfall_mib"], 504);
+    assert_eq!(
+        tracker.prefill_images.lock().unwrap().len(),
+        prefills_after_text,
+        "engine.prefill must not be invoked when Vision RAM gate fails"
+    );
+
+    // 3. Streaming continuation turn with `read` tool `input_image` -> 507 plumbed via DaemonClient
+    let tool_img_payload = json!({
+        "model": "qwen4-test",
+        "previous_response_id": prev_id,
+        "input": [{
+            "type": "function_call_output",
+            "call_id": "call_read_img",
+            "output": [
+                { "type": "input_text", "text": "Read image file [image/png]" },
+                { "type": "input_image", "image_url": img_url }
+            ]
+        }],
+        "stream": true
+    });
+    let (tx, _rx) = mpsc::channel();
+    match client.stream_response(&tool_img_payload, tx, &CancelToken::new()) {
+        Err(LeaseError::InsufficientMemory {
+            check,
+            for_vision: true,
+            ..
+        }) => {
+            assert_eq!(check.shortfall_mib, 504);
+            assert_eq!(check.threshold_mib, 1404);
+        }
+        other => panic!("expected InsufficientMemory(for_vision=true), got {other:?}"),
+    }
+    assert_eq!(
+        tracker.prefill_images.lock().unwrap().len(),
+        prefills_after_text,
+        "engine.prefill must not be invoked on streaming Vision 507"
+    );
+
+    // 4. Retrying that exact request with `force_vision: true` succeeds and passes image to prefill!
+    let mut forced_payload = tool_img_payload.clone();
+    forced_payload
+        .as_object_mut()
+        .unwrap()
+        .insert("force_vision".into(), json!(true));
+    let (tx2, rx2) = mpsc::channel();
+    client
+        .stream_response(&forced_payload, tx2, &CancelToken::new())
+        .expect("force_vision: true must override Vision RAM gate");
+    let mut saw_completed = false;
+    for ev in rx2 {
+        if matches!(ev, ResponseStreamEvent::Completed(_)) {
+            saw_completed = true;
+        }
+    }
+    assert!(saw_completed);
+    let recorded = tracker.prefill_images.lock().unwrap();
+    assert_eq!(recorded.len(), prefills_after_text + 1);
+    assert_eq!(recorded.last().unwrap().len(), 1);
+
+    srv.stop();
+    mgr.shutdown();
+    store.close();
+}
+
+#[test]
+fn http_server_edge_cases_chunked_100_continue_percent_ids_and_sse_disconnect_cancel() {
+    struct SlowCancelEngine {
+        tok: Qwen4Tokenizer,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl EngineClient for SlowCancelEngine {
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                max_ctx: 4096,
+                kv_pages: 64,
+                spec: "off".into(),
+                images: false,
+                model: "slow".into(),
+            }
+        }
+        fn model_fingerprint(&self) -> &str {
+            "slowfp"
+        }
+        fn prefill(
+            &self,
+            _slot: usize,
+            ids: &[u32],
+            _images: &[String],
+            _on_progress: Option<&mut dyn FnMut(PrefillProgress)>,
+            _abort: Option<&Arc<AtomicBool>>,
+        ) -> Result<PrefillResult, EngineError> {
+            Ok(PrefillResult {
+                pos: ids.len(),
+                ms: 1.0,
+                tps: 1000.0,
+            })
+        }
+        fn decode(
+            &self,
+            _slot: usize,
+            _max_new: usize,
+            _opts: &DecodeOptions,
+            on_token: Option<&mut dyn FnMut(u32)>,
+            abort: Option<&Arc<AtomicBool>>,
+        ) -> Result<DecodeResult, EngineError> {
+            let mut toks = Vec::new();
+            let first = self.tok.encode_data("h")[0];
+            toks.push(first);
+            if let Some(cb) = on_token {
+                cb(first);
+            }
+            // Wait idly (simulating slow decode / long reasoning) until client disconnects & server sets abort
+            let dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl {
+                if abort.is_some_and(|a| a.load(Ordering::Acquire)) {
+                    self.cancelled.store(true, Ordering::Release);
+                    return Ok(DecodeResult {
+                        tokens: toks,
+                        finish_reason: "cancel".into(),
+                        decode_ms: 10.0,
+                        tps: 10.0,
+                    });
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            toks.push(self.tok.id_im_end());
+            Ok(DecodeResult {
+                tokens: toks,
+                finish_reason: "stop".into(),
+                decode_ms: 5000.0,
+                tps: 1.0,
+            })
+        }
+        fn slot_reset(&self, _: usize) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn gdn_save(&self, _: usize, _: &Path) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn gdn_load(&self, _: usize, _: &Path) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn kv_save(&self, _: usize, _: &Path, _: usize) -> Result<usize, EngineError> {
+            Ok(1)
+        }
+        fn kv_load(&self, _: usize, _: &Path, _: isize) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn mem_stats(&self) -> Result<HashMap<String, String>, EngineError> {
+            Ok(HashMap::new())
+        }
+        fn vision_status(&self) -> Result<HashMap<String, String>, EngineError> {
+            Ok(HashMap::new())
+        }
+        fn close(&self) {}
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let tok = Qwen4Tokenizer::mini_byte();
+    let eng = FakeEngine::new(tok.clone(), vec![]);
+    let mut cfg = EngineLaunchConfig::new("fake", "/nonexistent/m.strata");
+    cfg.max_ctx = Some(4096);
+    let eng_f = eng.clone();
+    let mgr = EngineManager::new(
+        cfg,
+        EngineManagerOptions {
+            required_ram_mib: 100,
+            ram_headroom_mib: 512,
+            engine_factory: Some(Arc::new(move |_, _| {
+                Ok(eng_f.clone() as Arc<dyn EngineClient>)
+            })),
+            meminfo_reader: Some(Arc::new(|| {
+                HashMap::from([("MemTotal".into(), 16384), ("MemAvailable".into(), 16384)])
+            })),
+            ..EngineManagerOptions::default()
+        },
+    )
+    .unwrap();
+    let store = Arc::new(StateStore::new(tmp.path(), mgr.clone(), 1.0, 4096).unwrap());
+    let svc = ResponsesService::new(
+        mgr.clone(),
+        Some(mgr.clone()),
+        tok.clone(),
+        store.clone(),
+        HarnessConfig::default(),
+    );
+    let (http, srv) = spawn_test_server(svc);
+    let addr = http.addr.clone();
+
+    // 1. Chunked POST /v1/responses with extension + trailer
+    let json_payload = r#"{"input":"chunked ok","stream":false}"#;
+    let raw_chunked = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x};ext=1\r\n{}\r\n0\r\nX-End: yes\r\n\r\n",
+        json_payload.len(),
+        json_payload
+    );
+    let mut s = TcpStream::connect(&addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.write_all(raw_chunked.as_bytes()).unwrap();
+    let mut resp_bytes = Vec::new();
+    let _ = s.read_to_end(&mut resp_bytes);
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp_str}");
+    assert!(resp_str.contains("\"status\":\"completed\""), "got: {resp_str}");
+
+    // 2. Percent-encoded lease client_id with `/` and space (`client/a b`)
+    let client_id = "client/a b";
+    let (st, lease_st) = http.post_json(
+        "/v1/engine/leases",
+        &json!({ "client_id": client_id, "ttl_s": 60, "load": true }),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(lease_st["active_leases"], 1);
+    let enc_id = chardx::util::percent_encode_segment(client_id);
+    let (st, rel_st) = http.delete_json(&format!("/v1/engine/leases/{enc_id}?immediate=1"));
+    assert_eq!(st, 200);
+    assert_eq!(rel_st["active_leases"], 0);
+    assert_eq!(rel_st["loaded"], false);
+
+    // 3. HEAD /health has non-zero Content-Length header and empty body
+    let mut hs = TcpStream::connect(&addr).unwrap();
+    hs.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    hs.write_all(format!("HEAD /health HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut hbuf = Vec::new();
+    let _ = hs.read_to_end(&mut hbuf);
+    let hstr = String::from_utf8_lossy(&hbuf);
+    let (head_hdr, head_body) = hstr.split_once("\r\n\r\n").unwrap();
+    assert!(head_hdr.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head_hdr.contains("Content-Length: "));
+    assert!(head_body.is_empty());
+
+    srv.stop();
+    mgr.shutdown();
+    store.close();
+
+    // 4. End-to-end SSE instant CancelToken abort + idle server cancel detection on SlowCancelEngine
+    let tmp2 = TempDir::new().unwrap();
+    let engine_cancelled = Arc::new(AtomicBool::new(false));
+    let slow_eng: Arc<dyn EngineClient> = Arc::new(SlowCancelEngine {
+        tok: tok.clone(),
+        cancelled: Arc::clone(&engine_cancelled),
+    });
+    let store2 = Arc::new(StateStore::new(tmp2.path(), slow_eng.clone(), 1.0, 4096).unwrap());
+    let svc2 = ResponsesService::new(slow_eng, None, tok, store2.clone(), HarnessConfig::default());
+    let (http2, srv2) = spawn_test_server(svc2);
+    let client2 = DaemonClient::new(&format!("http://{}/v1", http2.addr)).unwrap();
+
+    let cancel = CancelToken::new();
+    let cancel_cb = cancel.clone();
+    let t0 = Instant::now();
+    let saw_created = Arc::new(AtomicBool::new(false));
+    let saw_created_cb = Arc::clone(&saw_created);
+    client2
+        .stream_response_with(
+            &json!({ "input": "hang until aborted", "stream": true }),
+            &cancel,
+            move |ev| {
+                if matches!(ev, ResponseStreamEvent::Created(_)) {
+                    saw_created_cb.store(true, Ordering::Release);
+                }
+                if matches!(ev, ResponseStreamEvent::ReasoningDelta(_)) {
+                    // Abort stream via CancelToken from another thread while reader is idle!
+                    let c = cancel_cb.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        c.cancel();
+                    });
+                }
+                true
+            },
+        )
+        .expect("cancelled stream must return Ok(()) cleanly");
+    assert!(saw_created.load(Ordering::Acquire));
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "CancelToken abort took {:?}",
+        t0.elapsed()
+    );
+
+    let wait_dl = Instant::now() + Duration::from_secs(2);
+    while !engine_cancelled.load(Ordering::Acquire) && Instant::now() < wait_dl {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        engine_cancelled.load(Ordering::Acquire),
+        "server did not cancel slow decode after client disconnected"
+    );
+
+    srv2.stop();
+    store2.close();
+}
+
+#[test]
+fn bash_timeout_and_abort_kill_entire_process_group() {
+    let dir = TempDir::new().unwrap();
+    let env = sandbox_test_env();
+
+    let check_pid_dead = |pid: i32| {
+        let dl = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    };
+
+    // 1. Timeout kills both shell and spawned child process group
+    let pid_file1 = dir.path().join("child1.pid");
+    let cmd1 = format!("sleep 30 & echo $! > {} && wait", pid_file1.display());
+    let t0 = Instant::now();
+    let res1 = execute_tool(
+        "bash",
+        &json!({ "command": cmd1, "timeout": 0.2 }),
+        dir.path(),
+        &env,
+        None,
+    );
+    assert!(res1.is_error && res1.as_text().contains("timed out"), "{}", res1.as_text());
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    if let Ok(raw) = fs::read_to_string(&pid_file1)
+        && let Ok(pid) = raw.trim().parse::<i32>()
+    {
+        assert!(check_pid_dead(pid), "timed-out grandchild pid {pid} survived SIGKILL!");
+    }
+
+    // 2. Abort kills both shell and spawned child process group
+    let pid_file2 = dir.path().join("child2.pid");
+    let cmd2 = format!("sleep 30 & echo $! > {} && wait", pid_file2.display());
+    let abort = Arc::new(AtomicBool::new(false));
+    let ab_bg = Arc::clone(&abort);
+    let ab_t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        ab_bg.store(true, Ordering::Release);
+    });
+    let t1 = Instant::now();
+    let res2 = execute_tool(
+        "bash",
+        &json!({ "command": cmd2 }),
+        dir.path(),
+        &env,
+        Some(&abort),
+    );
+    ab_t.join().unwrap();
+    assert!(res2.is_error && res2.as_text().contains("Command aborted"), "{}", res2.as_text());
+    assert!(t1.elapsed() < Duration::from_secs(2));
+    if let Ok(raw) = fs::read_to_string(&pid_file2)
+        && let Ok(pid) = raw.trim().parse::<i32>()
+    {
+        assert!(check_pid_dead(pid), "aborted grandchild pid {pid} survived SIGKILL!");
+    }
 }

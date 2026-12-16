@@ -4,12 +4,13 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::tools::bash::{
     configure_bash_env, find_shell, run_command_captured, validate_bash_args,
@@ -745,12 +746,8 @@ pub fn bwrap_available() -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
-async fn drop_scratch_blocking(scratch: ScratchDir) {
-    let _ = tokio::task::spawn_blocking(move || drop(scratch)).await;
-}
-
 /// Execute a `bash` tool invocation inside a `bwrap` CoW overlay sandbox and inspect all writes.
-pub async fn probe_bash(
+pub fn probe_bash(
     args: &Value,
     cwd: &Path,
     session_env: &SessionToolEnv,
@@ -765,89 +762,71 @@ pub async fn probe_bash(
         return SandboxProbe::Unavailable("disabled via CHARDX_SANDBOX=0".to_string());
     }
 
-    struct SandboxSetup {
-        canon_cwd: PathBuf,
-        scratch: ScratchDir,
-        overlay_pairs: Vec<(PathBuf, PathBuf)>,
-        bwrap_args: Vec<OsString>,
-    }
-
-    let cwd_owned = cwd.to_path_buf();
-    let prep = tokio::task::spawn_blocking(move || -> Result<SandboxSetup, String> {
-        let canon_cwd = fs::canonicalize(&cwd_owned)
-            .map_err(|e| format!("failed to canonicalize cwd {}: {e}", cwd_owned.display()))?;
-
-        let mut candidates = collect_base_overlay_candidates(&canon_cwd);
-        let Some((scratch_base, overlay_tmp)) = select_scratch_base(&candidates) else {
-            return Err("no writable scratch directory available for sandbox overlay".to_string());
-        };
-        if overlay_tmp && let Ok(tmp_canon) = fs::canonicalize("/tmp") {
-            candidates.push(tmp_canon);
+    let canon_cwd = match fs::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            return SandboxProbe::Unavailable(format!(
+                "failed to canonicalize cwd {}: {e}",
+                cwd.display()
+            ));
         }
-        let overlay_targets = finalize_overlay_targets(candidates);
+    };
 
-        let scratch = ScratchDir::create_in(&scratch_base).map_err(|e| {
-            format!(
+    let mut candidates = collect_base_overlay_candidates(&canon_cwd);
+    let Some((scratch_base, overlay_tmp)) = select_scratch_base(&candidates) else {
+        return SandboxProbe::Unavailable(
+            "no writable scratch directory available for sandbox overlay".to_string(),
+        );
+    };
+    if overlay_tmp && let Ok(tmp_canon) = fs::canonicalize("/tmp") {
+        candidates.push(tmp_canon);
+    }
+    let overlay_targets = finalize_overlay_targets(candidates);
+
+    let scratch = match ScratchDir::create_in(&scratch_base) {
+        Ok(s) => s,
+        Err(e) => {
+            return SandboxProbe::Unavailable(format!(
                 "failed to create sandbox scratch directory in {}: {e}",
                 scratch_base.display()
-            )
-        })?;
-
-        let mut overlay_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(overlay_targets.len());
-        let mut bwrap_args = build_root_mount_args();
-        if !overlay_tmp {
-            bwrap_args.push(OsString::from("--tmpfs"));
-            bwrap_args.push(OsString::from("/tmp"));
+            ));
         }
-
-        for (idx, lower) in overlay_targets.iter().enumerate() {
-            let upper = scratch.path().join(format!("u{idx}"));
-            let work = scratch.path().join(format!("w{idx}"));
-            if let Err(e) = fs::create_dir(&upper).and_then(|()| fs::create_dir(&work)) {
-                return Err(format!(
-                    "failed to prepare overlay dirs for {}: {e}",
-                    lower.display()
-                ));
-            }
-            if let Ok(l_meta) = fs::metadata(lower) {
-                let _ = fs::set_permissions(
-                    &upper,
-                    Permissions::from_mode((l_meta.mode() & 0o1777) | 0o700),
-                );
-            }
-            bwrap_args.push(OsString::from("--overlay-src"));
-            bwrap_args.push(lower.clone().into_os_string());
-            bwrap_args.push(OsString::from("--overlay"));
-            bwrap_args.push(upper.clone().into_os_string());
-            bwrap_args.push(work.into_os_string());
-            bwrap_args.push(lower.clone().into_os_string());
-            overlay_pairs.push((upper, lower.clone()));
-        }
-
-        Ok(SandboxSetup {
-            canon_cwd,
-            scratch,
-            overlay_pairs,
-            bwrap_args,
-        })
-    })
-    .await;
-
-    let SandboxSetup {
-        canon_cwd,
-        scratch,
-        overlay_pairs,
-        mut bwrap_args,
-    } = match prep {
-        Ok(Ok(v)) => v,
-        Ok(Err(msg)) => return SandboxProbe::Unavailable(msg),
-        Err(e) => return SandboxProbe::Unavailable(format!("sandbox setup task failed: {e}")),
     };
+
+    let mut overlay_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(overlay_targets.len());
+    let mut bwrap_args = build_root_mount_args();
+    if !overlay_tmp {
+        bwrap_args.push(OsString::from("--tmpfs"));
+        bwrap_args.push(OsString::from("/tmp"));
+    }
+
+    for (idx, lower) in overlay_targets.iter().enumerate() {
+        let upper = scratch.path().join(format!("u{idx}"));
+        let work = scratch.path().join(format!("w{idx}"));
+        if let Err(e) = fs::create_dir(&upper).and_then(|()| fs::create_dir(&work)) {
+            return SandboxProbe::Unavailable(format!(
+                "failed to prepare overlay dirs for {}: {e}",
+                lower.display()
+            ));
+        }
+        if let Ok(l_meta) = fs::metadata(lower) {
+            let _ = fs::set_permissions(
+                &upper,
+                Permissions::from_mode((l_meta.mode() & 0o1777) | 0o700),
+            );
+        }
+        bwrap_args.push(OsString::from("--overlay-src"));
+        bwrap_args.push(lower.clone().into_os_string());
+        bwrap_args.push(OsString::from("--overlay"));
+        bwrap_args.push(upper.clone().into_os_string());
+        bwrap_args.push(work.into_os_string());
+        bwrap_args.push(lower.clone().into_os_string());
+        overlay_pairs.push((upper, lower.clone()));
+    }
 
     let (info_read_fd, info_write_fd) = match make_cloexec_pipe() {
         Ok(pair) => pair,
         Err(e) => {
-            drop_scratch_blocking(scratch).await;
             return SandboxProbe::Unavailable(format!("failed to create --info-fd pipe: {e}"));
         }
     };
@@ -893,23 +872,20 @@ pub async fn probe_bash(
         });
     }
 
-    let captured = run_command_captured(cmd, validated.timeout_secs, abort, "bwrap").await;
+    let captured = run_command_captured(cmd, validated.timeout_secs, abort, "bwrap");
 
     // Close parent's write end before draining the info pipe.
     drop(info_write_fd);
     let info_bytes = read_fd_nonblocking(info_read_fd);
 
     if let Some(err) = captured.spawn_error {
-        drop_scratch_blocking(scratch).await;
         return SandboxProbe::Unavailable(format!("failed to spawn bwrap: {err}"));
     }
     if captured.aborted {
-        drop_scratch_blocking(scratch).await;
         return SandboxProbe::Aborted(captured.result);
     }
 
     if !info_fd_has_child_pid(&info_bytes) {
-        drop_scratch_blocking(scratch).await;
         if captured.timed_out {
             return SandboxProbe::Unavailable(
                 "bwrap timed out before launching command".to_string(),
@@ -929,18 +905,13 @@ pub async fn probe_bash(
         return SandboxProbe::Unavailable(detail);
     }
 
-    let writes = tokio::task::spawn_blocking(move || {
-        let mut writes = Vec::new();
-        for (upper, lower) in &overlay_pairs {
-            inspect_upper_dir(upper, lower, &mut writes);
-        }
-        writes.sort();
-        writes.dedup();
-        drop(scratch);
-        writes
-    })
-    .await
-    .unwrap_or_default();
+    let mut writes = Vec::new();
+    for (upper, lower) in &overlay_pairs {
+        inspect_upper_dir(upper, lower, &mut writes);
+    }
+    writes.sort();
+    writes.dedup();
+    drop(scratch);
 
     let raw_text = String::from_utf8_lossy(&captured.raw_output);
     let ro_write_blocked = detect_ro_write_blocked(captured.exit_code, &raw_text);

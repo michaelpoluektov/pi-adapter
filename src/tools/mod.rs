@@ -123,20 +123,7 @@ pub fn tool_definitions_for(selected_tools: &[String]) -> Vec<Value> {
     out
 }
 
-async fn run_blocking_tool(
-    name: &'static str,
-    args: &Value,
-    cwd: &Path,
-    f: fn(&Value, &Path) -> ToolExecResult,
-) -> ToolExecResult {
-    let a = args.clone();
-    let c = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || f(&a, &c))
-        .await
-        .unwrap_or_else(|e| ToolExecResult::err(format!("{name} task failed: {e}")))
-}
-
-pub async fn execute_tool(
+pub fn execute_tool(
     name: &str,
     args: &Value,
     cwd: &Path,
@@ -144,10 +131,10 @@ pub async fn execute_tool(
     abort: Option<&Arc<AtomicBool>>,
 ) -> ToolExecResult {
     match name {
-        "read" => run_blocking_tool("read", args, cwd, read::execute).await,
-        "write" => run_blocking_tool("write", args, cwd, write::execute).await,
-        "edit" => run_blocking_tool("edit", args, cwd, edit::execute).await,
-        "bash" => bash::execute(args, cwd, session_env, abort).await,
+        "read" => read::execute(args, cwd),
+        "write" => write::execute(args, cwd),
+        "edit" => edit::execute(args, cwd),
+        "bash" => bash::execute(args, cwd, session_env, abort),
         other => ToolExecResult::err(format!("Tool {other} not found")),
     }
 }

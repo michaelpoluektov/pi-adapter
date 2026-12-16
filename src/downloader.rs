@@ -1,9 +1,9 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
 
 use crate::config::{DownloadArgs, default_weights_dir};
 
@@ -115,7 +115,7 @@ fn verify_sha(path: &Path, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn run_download_weights(args: DownloadArgs) -> Result<(), String> {
+pub fn run_download_weights(args: DownloadArgs) -> Result<(), String> {
     let target_dir = args.target_dir.clone().unwrap_or_else(default_weights_dir);
     let items = build_items(&args);
 
@@ -223,7 +223,6 @@ pub async fn run_download_weights(args: DownloadArgs) -> Result<(), String> {
 
             let status = cmd
                 .status()
-                .await
                 .map_err(|e| format!("Failed to spawn curl for {}: {e}", item.name))?;
             if !status.success() {
                 return Err(format!("curl failed for {} ({status})", item.url));

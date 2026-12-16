@@ -7,13 +7,13 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
-    KeyModifiers,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::style::{Attribute as CAttribute, ResetColor, SetAttribute};
@@ -21,17 +21,16 @@ use crossterm::terminal::{
     Clear as TermClear, ClearType as TermClearType, EnterAlternateScreen, LeaveAlternateScreen,
     disable_raw_mode, enable_raw_mode,
 };
-use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
 
 use crate::client::{
     ClientMetrics, ClientToolCall, DaemonClient, LeaseError, ProgressUpdateEvent,
     ResponseStreamEvent,
 };
 use crate::config::{ChatArgs, ResumeArgs, default_sessions_dir};
+use crate::http_lite::CancelToken;
 use crate::manager::{EngineStatusPayload, LoadProgressSnapshot};
 use crate::prompt::{SystemPromptOptions, build_system_prompt};
 use crate::tools::bash::run_user_bang_command;
@@ -84,6 +83,9 @@ struct FinishedToolResult {
 }
 
 enum AppEvent {
+    Terminal(Event),
+    TerminalClosed,
+    SignalQuit,
     Progress(ProgressUpdateEvent),
     LeaseFinished {
         result: Box<Result<EngineStatusPayload, LeaseError>>,
@@ -101,7 +103,7 @@ enum AppEvent {
     ToolBatchFinished(Vec<FinishedToolResult>),
     ApprovalRequested {
         prompt: ApprovalPrompt,
-        reply: oneshot::Sender<bool>,
+        reply: mpsc::SyncSender<bool>,
     },
     CompactionFinished(Result<(String, String), String>),
     BangFinished {
@@ -179,7 +181,7 @@ fn tool_error_entry(call_id: String, tool_name: String, msg: String) -> SessionE
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_read_only_batch(
+fn execute_read_only_batch(
     calls: &[ClientToolCall],
     stop_reason: &str,
     selected_tools: &[String],
@@ -187,91 +189,89 @@ async fn execute_read_only_batch(
     env: &SessionToolEnv,
     allow_unconfirmed_writes: bool,
     interactive: bool,
-    abort: Option<Arc<AtomicBool>>,
+    abort: Option<&Arc<AtomicBool>>,
 ) -> Vec<FinishedToolResult> {
-    enum BatchSlot {
+    enum BatchSlot<'a> {
         Invalid(FinishedToolResult),
         Pending {
             call_id: String,
             tool_name: String,
-            handle: tokio::task::JoinHandle<crate::tools::ToolExecResult>,
+            handle: thread::ScopedJoinHandle<'a, crate::tools::ToolExecResult>,
         },
     }
 
-    let mut slots = Vec::with_capacity(calls.len());
-    for tc in calls {
-        match validate_tool_call(tc, stop_reason, selected_tools) {
-            Err(msg) => slots.push(BatchSlot::Invalid(FinishedToolResult {
-                call_id: tc.call_id.clone(),
-                tool_name: tc.name.clone(),
-                output_value: Value::String(msg.clone()),
-                display_text: msg,
-                is_error: true,
-            })),
-            Ok(parsed_args) => {
-                let name = tc.name.clone();
-                let cwd_owned = cwd.to_path_buf();
-                let env_owned = env.clone();
-                let ab = abort.clone();
-                let handle = tokio::spawn(async move {
-                    execute_tool_with_gate(
-                        &name,
-                        &parsed_args,
-                        &cwd_owned,
-                        &env_owned,
-                        allow_unconfirmed_writes,
-                        interactive,
-                        ab.as_ref(),
-                        |_| async { false },
-                    )
-                    .await
-                });
-                slots.push(BatchSlot::Pending {
+    thread::scope(|scope| {
+        let mut slots = Vec::with_capacity(calls.len());
+        for tc in calls {
+            match validate_tool_call(tc, stop_reason, selected_tools) {
+                Err(msg) => slots.push(BatchSlot::Invalid(FinishedToolResult {
                     call_id: tc.call_id.clone(),
                     tool_name: tc.name.clone(),
-                    handle,
-                });
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(slots.len());
-    for slot in slots {
-        match slot {
-            BatchSlot::Invalid(err) => out.push(err),
-            BatchSlot::Pending {
-                call_id,
-                tool_name,
-                handle,
-            } => match handle.await {
-                Ok(res) => out.push(FinishedToolResult {
-                    call_id,
-                    tool_name,
-                    output_value: res.to_responses_output_value(),
-                    display_text: res.as_text(),
-                    is_error: res.is_error,
-                }),
-                Err(e) => {
-                    let msg = format!("Tool \"{tool_name}\" task failed: {e}");
-                    out.push(FinishedToolResult {
-                        call_id,
-                        tool_name,
-                        output_value: Value::String(msg.clone()),
-                        display_text: msg,
-                        is_error: true,
+                    output_value: Value::String(msg.clone()),
+                    display_text: msg,
+                    is_error: true,
+                })),
+                Ok(parsed_args) => {
+                    let name = tc.name.as_str();
+                    let handle = scope.spawn(move || {
+                        execute_tool_with_gate(
+                            name,
+                            &parsed_args,
+                            cwd,
+                            env,
+                            allow_unconfirmed_writes,
+                            interactive,
+                            abort,
+                            |_| false,
+                        )
+                    });
+                    slots.push(BatchSlot::Pending {
+                        call_id: tc.call_id.clone(),
+                        tool_name: tc.name.clone(),
+                        handle,
                     });
                 }
-            },
+            }
         }
-    }
-    out
+
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                BatchSlot::Invalid(err) => out.push(err),
+                BatchSlot::Pending {
+                    call_id,
+                    tool_name,
+                    handle,
+                } => match handle.join() {
+                    Ok(res) => out.push(FinishedToolResult {
+                        call_id,
+                        tool_name,
+                        output_value: res.to_responses_output_value(),
+                        display_text: res.as_text(),
+                        is_error: res.is_error,
+                    }),
+                    Err(_) => {
+                        let msg = format!("Tool \"{tool_name}\" worker panicked");
+                        out.push(FinishedToolResult {
+                            call_id,
+                            tool_name,
+                            output_value: Value::String(msg.clone()),
+                            display_text: msg,
+                            is_error: true,
+                        });
+                    }
+                },
+            }
+        }
+        out
+    })
 }
 
 /// Headless one-shot print mode (`chardx -p "..."`).
 /// Acquires lease (with background heartbeat), runs the agentic tool loop (parallelizing
 /// contiguous read-only tool batches while serializing mutating tools), prints final assistant
 /// response text to stdout, cleans up ephemeral daemon state, and releases lease cleanly.
-pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(), String> {
+pub fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
     let selected_tools = parse_selected_tools(&args.tools);
     let mut prompt_opts = SystemPromptOptions::for_cwd(cwd.clone(), selected_tools.clone());
@@ -292,27 +292,38 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
                 false,
                 Duration::from_secs(180),
             )
-            .await
             .map_err(|e| e.to_string())?;
         lease_held = true;
     }
 
+    let hb_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let hb_handle = if lease_held {
         let c = client.clone();
         let cid = client_id.clone();
         let ttl = args.lease_ttl_s;
         let hb_ms = args.heartbeat_ms.max(2000);
-        Some(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(hb_ms));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                let _ = c
-                    .acquire_lease(&cid, ttl, false, false, Duration::from_secs(3))
-                    .await;
-            }
-        }))
+        let stop_ref = Arc::clone(&hb_stop);
+        thread::Builder::new()
+            .name("chardx-headless-hb".to_string())
+            .spawn(move || {
+                let interval = Duration::from_millis(hb_ms);
+                let (lock, cv) = &*stop_ref;
+                loop {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cv
+                        .wait_timeout(guard, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    let _ = c.acquire_lease(&cid, ttl, false, false, Duration::from_secs(3));
+                }
+            })
+            .ok()
     } else {
         None
     };
@@ -329,54 +340,65 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
 
     let mut last_assistant_text = String::new();
     let mut ephemeral_rids: Vec<String> = Vec::new();
-    let result: Result<(), String> = async {
+    let result: Result<(), String> = (|| {
         for _step in 0..64 {
             let resumable_prev = match session.latest_response_id() {
-                Some(rid) if client.head_response_resumable(rid).await => Some(rid.to_string()),
+                Some(rid) if client.head_response_resumable(rid) => Some(rid.to_string()),
                 _ => None,
             };
             let payload = session.build_request_payload(resumable_prev.as_deref());
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let abort = Arc::new(AtomicBool::new(false));
-            let c = client.clone();
-            let ab = Arc::clone(&abort);
-            let stream_task = tokio::spawn(async move { c.stream_response(&payload, tx, ab).await });
+            let cancel = CancelToken::new();
 
             let mut resp_id: Option<String> = None;
             let mut reasoning = String::new();
             let mut text = String::new();
             let mut tool_calls: Vec<ClientToolCall> = Vec::new();
             let mut stop_reason = "completed".to_string();
+            let mut stream_err: Option<String> = None;
 
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    ResponseStreamEvent::Created(id) => resp_id = Some(id),
-                    ResponseStreamEvent::ReasoningDelta(d) => reasoning.push_str(&d),
-                    ResponseStreamEvent::TextDelta(d) => text.push_str(&d),
-                    ResponseStreamEvent::ToolCallDone(tc) => tool_calls.push(tc),
-                    ResponseStreamEvent::Completed(resp) => {
-                        if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
-                            resp_id = Some(id.to_string());
+            client
+                .stream_response_with(&payload, &cancel, |ev| {
+                    match ev {
+                        ResponseStreamEvent::Created(id) => resp_id = Some(id),
+                        ResponseStreamEvent::ReasoningDelta(d) => reasoning.push_str(&d),
+                        ResponseStreamEvent::TextDelta(d) => text.push_str(&d),
+                        ResponseStreamEvent::ToolCallDone(tc) => tool_calls.push(tc),
+                        ResponseStreamEvent::Completed(resp) => {
+                            if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                                resp_id = Some(id.to_string());
+                            }
+                            stop_reason = "completed".to_string();
                         }
-                        stop_reason = "completed".to_string();
-                    }
-                    ResponseStreamEvent::Incomplete(resp) => {
-                        if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
-                            resp_id = Some(id.to_string());
+                        ResponseStreamEvent::Incomplete(resp) => {
+                            if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
+                                resp_id = Some(id.to_string());
+                            }
+                            stop_reason = resp
+                                .get("incomplete_details")
+                                .and_then(|d| d.get("reason"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("incomplete")
+                                .to_string();
                         }
-                        stop_reason = resp
-                            .get("incomplete_details")
-                            .and_then(|d| d.get("reason"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("incomplete")
-                            .to_string();
+                        ResponseStreamEvent::InsufficientVisionMemory(mc) => {
+                            stream_err = Some(format!(
+                                "Insufficient RAM to load Vision encoder (need {} MiB, {} MiB available).",
+                                mc.threshold_mib, mc.mem_available_mib
+                            ));
+                            return false;
+                        }
+                        ResponseStreamEvent::Error(e) => {
+                            stream_err = Some(e);
+                            return false;
+                        }
+                        ResponseStreamEvent::Metrics(_) => {}
                     }
-                    ResponseStreamEvent::Error(e) => return Err(e),
-                    ResponseStreamEvent::Metrics(_) => {}
-                }
-            }
-            if let Ok(Err(e)) = stream_task.await {
-                return Err(e.to_string());
+                    true
+                })
+                .map_err(|e| e.to_string())?;
+
+            if let Some(err) = stream_err {
+                return Err(err);
             }
 
             if let Some(ref id) = resp_id
@@ -426,8 +448,7 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
                         args.allow_unconfirmed_writes,
                         false,
                         None,
-                    )
-                    .await;
+                    );
                     for r in results {
                         session.entries.push(SessionEntry::ToolResult {
                             call_id: r.call_id,
@@ -457,9 +478,8 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
                         args.allow_unconfirmed_writes,
                         false,
                         None,
-                        |_| async { false },
-                    )
-                    .await;
+                        |_| false,
+                    );
                     session.entries.push(SessionEntry::ToolResult {
                         call_id: tc.call_id.clone(),
                         tool_name: tc.name.clone(),
@@ -471,17 +491,21 @@ pub async fn run_headless_print(args: ChatArgs, prompt_text: String) -> Result<(
             }
         }
         Ok(())
-    }
-    .await;
+    })();
 
+    {
+        let (lock, cv) = &*hb_stop;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
     if let Some(hb) = hb_handle {
-        hb.abort();
+        let _ = hb.join();
     }
     for rid in ephemeral_rids.into_iter().rev() {
-        let _ = client.delete_response(&rid).await;
+        let _ = client.delete_response(&rid);
     }
     if lease_held {
-        client.release_lease(&client_id).await;
+        client.release_lease(&client_id);
     }
 
     result?;
@@ -501,12 +525,14 @@ struct TuiRuntime {
     client: DaemonClient,
     client_id: String,
     session: SessionState,
-    tx: mpsc::UnboundedSender<AppEvent>,
+    tx: mpsc::Sender<AppEvent>,
+    background_workers: bool,
 
     engine_loaded: bool,
     lease_held: bool,
     lease_in_flight: bool,
     pending_prompt_after_load: bool,
+    pending_turn_payload: Option<Value>,
     load_progress: LoadProgressSnapshot,
     metrics: ClientMetrics,
 
@@ -514,11 +540,11 @@ struct TuiRuntime {
     cur_resp_id: Option<String>,
     cur_tool_calls: Vec<ClientToolCall>,
     cur_stop_reason: String,
-    active_abort: Option<Arc<AtomicBool>>,
+    active_abort: Option<CancelToken>,
     pending_tools_queue: VecDeque<ClientToolCall>,
     pending_tools_stop_reason: String,
     tool_running: bool,
-    pending_approval_reply: Option<oneshot::Sender<bool>>,
+    pending_approval_reply: Option<mpsc::SyncSender<bool>>,
 
     session_dirty: bool,
     unsynced_writes: bool,
@@ -543,9 +569,10 @@ impl TuiRuntime {
         args: ChatArgs,
         cwd: PathBuf,
         client: DaemonClient,
-        tx: mpsc::UnboundedSender<AppEvent>,
+        tx: mpsc::Sender<AppEvent>,
         sessions_dir: PathBuf,
         initial_session: Option<(SavedSession, Option<bool>)>,
+        background_workers: bool,
     ) -> Self {
         let selected_tools = parse_selected_tools(&args.tools);
         let mut prompt_opts = SystemPromptOptions::for_cwd(cwd.clone(), selected_tools.clone());
@@ -609,10 +636,12 @@ impl TuiRuntime {
             client_id: format!("chardx-{}", crate::util::new_uuid_v4()),
             session,
             tx,
+            background_workers,
             engine_loaded: false,
             lease_held: false,
             lease_in_flight: false,
             pending_prompt_after_load: false,
+            pending_turn_payload: None,
             load_progress: LoadProgressSnapshot::default(),
             metrics,
             streaming: StreamingView::default(),
@@ -652,7 +681,7 @@ impl TuiRuntime {
         self.session_dirty = false;
         self.unsynced_writes = true;
         let generation = self.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        if tokio::runtime::Handle::try_current().is_err() {
+        if !self.background_workers {
             let _guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
             match save_session_opts(&self.sessions_dir, &saved, false) {
                 Ok(_) => {
@@ -668,20 +697,22 @@ impl TuiRuntime {
         let save_gen = Arc::clone(&self.save_gen);
         let saved_gen = Arc::clone(&self.saved_gen);
         let save_lock = Arc::clone(&self.save_lock);
-        tokio::task::spawn_blocking(move || {
-            let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if generation < save_gen.load(Ordering::SeqCst) {
-                return;
-            }
-            match save_session_opts(&sessions_dir, &saved, false) {
-                Ok(_) => {
-                    saved_gen.store(generation, Ordering::SeqCst);
+        let _ = thread::Builder::new()
+            .name("chardx-session-save".to_string())
+            .spawn(move || {
+                let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if generation < save_gen.load(Ordering::SeqCst) {
+                    return;
                 }
-                Err(e) => {
-                    log::warn!("Failed to persist session {}: {e}", saved.session_id);
+                match save_session_opts(&sessions_dir, &saved, false) {
+                    Ok(_) => {
+                        saved_gen.store(generation, Ordering::SeqCst);
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to persist session {}: {e}", saved.session_id);
+                    }
                 }
-            }
-        });
+            });
     }
 
     fn persist_session_sync(&mut self, fsync: bool) {
@@ -713,17 +744,17 @@ impl TuiRuntime {
             || has_persistable_entries(&self.session.entries)
             || self.pending_prompt_after_load
             || self.streaming.active
+            || !self.background_workers
         {
-            return;
-        }
-        if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         let c = self.client.clone();
         let payload = self.session.build_warmup_payload();
-        tokio::spawn(async move {
-            let _ = c.warmup_prefix(&payload).await;
-        });
+        let _ = thread::Builder::new()
+            .name("chardx-warmup".to_string())
+            .spawn(move || {
+                let _ = c.warmup_prefix(&payload);
+            });
     }
 
     fn apply_render_outcome(&mut self, out: UiRenderOutcome) {
@@ -761,42 +792,68 @@ impl TuiRuntime {
         let cid = self.client_id.clone();
         let ttl = self.args.lease_ttl_s;
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let res = c
-                .acquire_lease(&cid, ttl, true, force, Duration::from_secs(180))
-                .await;
-            let _ = tx.send(AppEvent::LeaseFinished {
-                result: Box::new(res),
-                from_command,
+        if !self.background_workers {
+            return;
+        }
+        let _ = thread::Builder::new()
+            .name("chardx-lease".to_string())
+            .spawn(move || {
+                let res = c.acquire_lease(&cid, ttl, true, force, Duration::from_secs(180));
+                let _ = tx.send(AppEvent::LeaseFinished {
+                    result: Box::new(res),
+                    from_command,
+                });
             });
-        });
     }
 
-    fn spawn_turn_stream(&self, payload: Value, abort: Arc<AtomicBool>) {
+    fn spawn_turn_stream(&mut self, payload: Value, cancel: CancelToken) {
+        self.pending_turn_payload = Some(payload.clone());
+        if !self.background_workers {
+            return;
+        }
         let c = self.client.clone();
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let (stx, mut srx) = mpsc::unbounded_channel();
-            let c2 = c.clone();
-            let ab2 = Arc::clone(&abort);
-            let stream_task =
-                tokio::spawn(async move { c2.stream_response(&payload, stx, ab2).await });
+        let _ = thread::Builder::new()
+            .name("chardx-turn-stream".to_string())
+            .spawn(move || {
+                let tx_ev = tx.clone();
+                match c.stream_response_with(&payload, &cancel, move |ev| {
+                    tx_ev.send(AppEvent::TurnStream(ev)).is_ok()
+                }) {
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::TurnStreamFailed(err));
+                    }
+                    Ok(()) => {
+                        let _ = tx.send(AppEvent::TurnStreamEnded);
+                    }
+                }
+            });
+    }
 
-            while let Some(ev) = srx.recv().await {
-                if tx.send(AppEvent::TurnStream(ev)).is_err() {
-                    return;
-                }
+    fn retry_pending_vision_turn(&mut self, force_vision: bool) {
+        let Some(mut payload) = self.pending_turn_payload.clone() else {
+            self.start_model_turn();
+            return;
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            if force_vision {
+                obj.insert("force_vision".to_string(), Value::Bool(true));
+            } else {
+                obj.remove("force_vision");
             }
-
-            match stream_task.await {
-                Ok(Err(err)) => {
-                    let _ = tx.send(AppEvent::TurnStreamFailed(err));
-                }
-                _ => {
-                    let _ = tx.send(AppEvent::TurnStreamEnded);
-                }
-            }
-        });
+        }
+        self.streaming = StreamingView {
+            active: true,
+            reasoning: String::new(),
+            text: String::new(),
+            active_tool: None,
+        };
+        self.cur_resp_id = None;
+        self.cur_tool_calls.clear();
+        self.cur_stop_reason = "completed".to_string();
+        let cancel = CancelToken::new();
+        self.active_abort = Some(cancel.clone());
+        self.spawn_turn_stream(payload, cancel);
     }
 
     fn start_model_turn(&mut self) {
@@ -819,23 +876,30 @@ impl TuiRuntime {
         self.cur_tool_calls.clear();
         self.cur_stop_reason = "completed".to_string();
 
-        let abort = Arc::new(AtomicBool::new(false));
-        self.active_abort = Some(Arc::clone(&abort));
+        let cancel = CancelToken::new();
+        self.active_abort = Some(cancel.clone());
 
         if let Some(rid) = self.session.latest_response_id().map(str::to_string) {
+            if !self.background_workers {
+                let payload = self.session.build_request_payload(Some(&rid));
+                self.spawn_turn_stream(payload, cancel);
+                return;
+            }
             let c = self.client.clone();
             let tx = self.tx.clone();
-            tokio::spawn(async move {
-                let resumable = if abort.load(Ordering::Relaxed) {
-                    false
-                } else {
-                    c.head_response_resumable(&rid).await
-                };
-                let _ = tx.send(AppEvent::HeadProbeDone { rid, resumable });
-            });
+            let _ = thread::Builder::new()
+                .name("chardx-head-probe".to_string())
+                .spawn(move || {
+                    let resumable = if cancel.is_cancelled() {
+                        false
+                    } else {
+                        c.head_response_resumable(&rid)
+                    };
+                    let _ = tx.send(AppEvent::HeadProbeDone { rid, resumable });
+                });
         } else {
             let payload = self.session.build_request_payload(None);
-            self.spawn_turn_stream(payload, abort);
+            self.spawn_turn_stream(payload, cancel);
         }
     }
 
@@ -899,8 +963,9 @@ impl TuiRuntime {
                 let cwd = self.cwd.clone();
                 let allow_unconfirmed = self.args.allow_unconfirmed_writes;
                 let tx = self.tx.clone();
-                let abort = Arc::new(AtomicBool::new(false));
-                self.active_abort = Some(Arc::clone(&abort));
+                let cancel = CancelToken::new();
+                self.active_abort = Some(cancel.clone());
+                let abort = cancel.aborted_flag();
                 let env = SessionToolEnv {
                     session_id: self.session.session_id.clone(),
                     provider: "qwen4".to_string(),
@@ -908,20 +973,21 @@ impl TuiRuntime {
                     reasoning_level: self.session.thinking_level.clone(),
                 };
 
-                tokio::spawn(async move {
-                    let results = execute_read_only_batch(
-                        &batch,
-                        &stop_reason,
-                        &selected_tools,
-                        &cwd,
-                        &env,
-                        allow_unconfirmed,
-                        true,
-                        Some(abort),
-                    )
-                    .await;
-                    let _ = tx.send(AppEvent::ToolBatchFinished(results));
-                });
+                let _ = thread::Builder::new()
+                    .name("chardx-tool-batch".to_string())
+                    .spawn(move || {
+                        let results = execute_read_only_batch(
+                            &batch,
+                            &stop_reason,
+                            &selected_tools,
+                            &cwd,
+                            &env,
+                            allow_unconfirmed,
+                            true,
+                            Some(&abort),
+                        );
+                        let _ = tx.send(AppEvent::ToolBatchFinished(results));
+                    });
                 return;
             }
 
@@ -951,8 +1017,9 @@ impl TuiRuntime {
             let cwd = self.cwd.clone();
             let allow_unconfirmed = self.args.allow_unconfirmed_writes;
             let tx = self.tx.clone();
-            let abort = Arc::new(AtomicBool::new(false));
-            self.active_abort = Some(Arc::clone(&abort));
+            let cancel = CancelToken::new();
+            self.active_abort = Some(cancel.clone());
+            let abort = cancel.aborted_flag();
             let env = SessionToolEnv {
                 session_id: self.session.session_id.clone(),
                 provider: "qwen4".to_string(),
@@ -960,37 +1027,38 @@ impl TuiRuntime {
                 reasoning_level: self.session.thinking_level.clone(),
             };
 
-            tokio::spawn(async move {
-                let tx_approve = tx.clone();
-                let res = execute_tool_with_gate(
-                    &tc.name,
-                    &parsed_args,
-                    &cwd,
-                    &env,
-                    allow_unconfirmed,
-                    true,
-                    Some(&abort),
-                    move |prompt| async move {
-                        let (rtx, rrx) = oneshot::channel();
-                        if tx_approve
-                            .send(AppEvent::ApprovalRequested { prompt, reply: rtx })
-                            .is_err()
-                        {
-                            return false;
-                        }
-                        rrx.await.unwrap_or(false)
-                    },
-                )
-                .await;
+            let _ = thread::Builder::new()
+                .name("chardx-tool-exec".to_string())
+                .spawn(move || {
+                    let tx_approve = tx.clone();
+                    let res = execute_tool_with_gate(
+                        &tc.name,
+                        &parsed_args,
+                        &cwd,
+                        &env,
+                        allow_unconfirmed,
+                        true,
+                        Some(&abort),
+                        move |prompt| {
+                            let (rtx, rrx) = mpsc::sync_channel(1);
+                            if tx_approve
+                                .send(AppEvent::ApprovalRequested { prompt, reply: rtx })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            rrx.recv().unwrap_or(false)
+                        },
+                    );
 
-                let _ = tx.send(AppEvent::ToolBatchFinished(vec![FinishedToolResult {
-                    call_id: tc.call_id,
-                    tool_name: tc.name,
-                    output_value: res.to_responses_output_value(),
-                    display_text: res.as_text(),
-                    is_error: res.is_error,
-                }]));
-            });
+                    let _ = tx.send(AppEvent::ToolBatchFinished(vec![FinishedToolResult {
+                        call_id: tc.call_id,
+                        tool_name: tc.name,
+                        output_value: res.to_responses_output_value(),
+                        display_text: res.as_text(),
+                        is_error: res.is_error,
+                    }]));
+                });
             return;
         }
 
@@ -1056,19 +1124,22 @@ impl TuiRuntime {
             model: self.session.model_id.clone(),
             reasoning_level: self.session.thinking_level.clone(),
         };
-        let abort = Arc::new(AtomicBool::new(false));
-        self.active_abort = Some(Arc::clone(&abort));
+        let cancel = CancelToken::new();
+        self.active_abort = Some(cancel.clone());
+        let abort = cancel.aborted_flag();
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let (output, _code, is_error) =
-                run_user_bang_command(&command, &cwd, &env, Some(&abort)).await;
-            let _ = tx.send(AppEvent::BangFinished {
-                command,
-                output,
-                include_in_context,
-                is_error,
+        let _ = thread::Builder::new()
+            .name("chardx-bang".to_string())
+            .spawn(move || {
+                let (output, _code, is_error) =
+                    run_user_bang_command(&command, &cwd, &env, Some(&abort));
+                let _ = tx.send(AppEvent::BangFinished {
+                    command,
+                    output,
+                    include_in_context,
+                    is_error,
+                });
             });
-        });
     }
 
     fn handle_slash_command(&mut self, raw: &str) {
@@ -1088,10 +1159,12 @@ impl TuiRuntime {
                 self.engine_loaded = false;
                 let c = self.client.clone();
                 let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let res = c.unload_engine().await;
-                    let _ = tx.send(AppEvent::UnloadFinished(res));
-                });
+                let _ = thread::Builder::new()
+                    .name("chardx-unload".to_string())
+                    .spawn(move || {
+                        let res = c.unload_engine();
+                        let _ = tx.send(AppEvent::UnloadFinished(res));
+                    });
             }
             "new" => {
                 self.persist_session_sync(false);
@@ -1153,28 +1226,32 @@ impl TuiRuntime {
                 };
                 let c = self.client.clone();
                 let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let (stx, mut srx) = mpsc::unbounded_channel();
-                    let ab = Arc::new(AtomicBool::new(false));
-                    let c2 = c.clone();
-                    let t = tokio::spawn(async move { c2.stream_response(&req, stx, ab).await });
-                    let mut summary = String::new();
-                    while let Some(ev) = srx.recv().await {
-                        match ev {
-                            ResponseStreamEvent::TextDelta(d) => summary.push_str(&d),
-                            ResponseStreamEvent::Error(e) => {
-                                let _ = tx.send(AppEvent::CompactionFinished(Err(e)));
-                                return;
+                let cancel = CancelToken::new();
+                self.active_abort = Some(cancel.clone());
+                let _ = thread::Builder::new()
+                    .name("chardx-compact".to_string())
+                    .spawn(move || {
+                        let mut summary = String::new();
+                        let mut stream_err: Option<String> = None;
+                        let res = c.stream_response_with(&req, &cancel, |ev| match ev {
+                            ResponseStreamEvent::TextDelta(d) => {
+                                summary.push_str(&d);
+                                true
                             }
-                            _ => {}
+                            ResponseStreamEvent::Error(e) => {
+                                stream_err = Some(e);
+                                false
+                            }
+                            _ => true,
+                        });
+                        if let Some(e) = stream_err {
+                            let _ = tx.send(AppEvent::CompactionFinished(Err(e)));
+                        } else if let Err(e) = res {
+                            let _ = tx.send(AppEvent::CompactionFinished(Err(e.to_string())));
+                        } else {
+                            let _ = tx.send(AppEvent::CompactionFinished(Ok((summary, file_tags))));
                         }
-                    }
-                    if let Ok(Err(e)) = t.await {
-                        let _ = tx.send(AppEvent::CompactionFinished(Err(e.to_string())));
-                    } else {
-                        let _ = tx.send(AppEvent::CompactionFinished(Ok((summary, file_tags))));
-                    }
-                });
+                    });
             }
             "session" => {
                 let rid = self
@@ -1224,7 +1301,7 @@ impl TuiRuntime {
             let cwd = self.cwd.clone();
             let client = self.client.clone();
             let tx = self.tx.clone();
-            if tokio::runtime::Handle::try_current().is_err() {
+            if !self.background_workers {
                 let sessions = list_sessions(&sessions_dir, Some(&cwd));
                 let ids = sessions.iter().take(15).map(|s| s.session_id.clone()).collect();
                 let text = format_resume_notice(
@@ -1236,25 +1313,22 @@ impl TuiRuntime {
                 self.notice(NoticeLevel::Info, text);
                 return;
             }
-            tokio::spawn(async move {
-                let cwd_for_fs = cwd.clone();
-                let sessions: Vec<SavedSession> = tokio::task::spawn_blocking(move || {
-                    list_sessions(&sessions_dir, Some(&cwd_for_fs))
+            let _ = thread::Builder::new()
+                .name("chardx-resume-list".to_string())
+                .spawn(move || {
+                    let sessions: Vec<SavedSession> = list_sessions(&sessions_dir, Some(&cwd))
                         .into_iter()
                         .take(15)
-                        .collect()
-                })
-                .await
-                .unwrap_or_default();
-                let cached_flags = probe_sessions_cached(&client, &sessions).await;
-                let ids = sessions.iter().map(|s| s.session_id.clone()).collect();
-                let text = format_resume_notice(&sessions, &cached_flags, &cwd);
-                let _ = tx.send(AppEvent::ResumeListReady { text, ids });
-            });
+                        .collect();
+                    let cached_flags = probe_sessions_cached(&client, &sessions);
+                    let ids = sessions.iter().map(|s| s.session_id.clone()).collect();
+                    let text = format_resume_notice(&sessions, &cached_flags, &cwd);
+                    let _ = tx.send(AppEvent::ResumeListReady { text, ids });
+                });
             return;
         }
 
-        if tokio::runtime::Handle::try_current().is_err() {
+        if !self.background_workers {
             let target_id = if let Ok(num) = arg.parse::<usize>()
                 && num >= 1
             {
@@ -1297,8 +1371,9 @@ impl TuiRuntime {
         let cached_list = self.last_resume_list.clone();
         let client = self.client.clone();
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let load_res = tokio::task::spawn_blocking(move || {
+        let _ = thread::Builder::new()
+            .name("chardx-resume-load".to_string())
+            .spawn(move || {
                 let target_id = if let Ok(num) = arg_owned.parse::<usize>()
                     && num >= 1
                 {
@@ -1309,34 +1384,31 @@ impl TuiRuntime {
                         match sessions.get(num - 1) {
                             Some(s) => s.session_id.clone(),
                             None => {
-                                return Err(format!(
+                                let _ = tx.send(AppEvent::ResumeLoadError(format!(
                                     "Session #{num} not found ({} saved sessions for this directory).",
                                     sessions.len()
-                                ));
+                                )));
+                                return;
                             }
                         }
                     }
                 } else {
                     arg_owned
                 };
-                load_session(&sessions_dir, &target_id)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("Failed to load session: {e}")));
 
-            match load_res {
-                Ok(saved) => {
-                    let cached = probe_session_cached(&client, &saved).await;
-                    let _ = tx.send(AppEvent::ResumeLoaded {
-                        saved: Box::new(saved),
-                        cached,
-                    });
+                match load_session(&sessions_dir, &target_id) {
+                    Ok(saved) => {
+                        let cached = probe_session_cached(&client, &saved);
+                        let _ = tx.send(AppEvent::ResumeLoaded {
+                            saved: Box::new(saved),
+                            cached,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::ResumeLoadError(e));
+                    }
                 }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::ResumeLoadError(e));
-                }
-            }
-        });
+            });
     }
 
     fn apply_resumed_session(&mut self, saved: SavedSession, cached: bool) {
@@ -1381,37 +1453,74 @@ impl TuiRuntime {
         // Modal intercepts all keys
         if let Some(modal) = self.modal.clone() {
             match modal {
-                ActiveModal::LowRam { check, mut selected } => match key.code {
+                ActiveModal::LowRam {
+                    check,
+                    for_vision,
+                    mut selected,
+                } => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         selected = selected.saturating_sub(1);
-                        self.modal = Some(ActiveModal::LowRam { check, selected });
+                        self.modal = Some(ActiveModal::LowRam {
+                            check,
+                            for_vision,
+                            selected,
+                        });
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         selected = (selected + 1).min(2);
-                        self.modal = Some(ActiveModal::LowRam { check, selected });
+                        self.modal = Some(ActiveModal::LowRam {
+                            check,
+                            for_vision,
+                            selected,
+                        });
                     }
                     KeyCode::Char('1') => {
                         self.modal = None;
-                        self.trigger_lease_acquire(false, false);
+                        if for_vision {
+                            self.retry_pending_vision_turn(false);
+                        } else {
+                            self.trigger_lease_acquire(false, false);
+                        }
                     }
                     KeyCode::Char('2') => {
                         self.modal = None;
-                        self.trigger_lease_acquire(true, false);
+                        if for_vision {
+                            self.retry_pending_vision_turn(true);
+                        } else {
+                            self.trigger_lease_acquire(true, false);
+                        }
                     }
                     KeyCode::Char('3') | KeyCode::Esc => {
                         self.modal = None;
-                        self.pending_prompt_after_load = false;
-                        self.notice(
-                            NoticeLevel::Warning,
-                            "Qwen4 not loaded. Free RAM and run /load or send a message to retry.",
-                        );
+                        if for_vision {
+                            self.pending_turn_payload = None;
+                            self.notice(
+                                NoticeLevel::Warning,
+                                "Vision load cancelled. Free RAM and resend to process images.",
+                            );
+                        } else {
+                            self.pending_prompt_after_load = false;
+                            self.notice(
+                                NoticeLevel::Warning,
+                                "Qwen4 not loaded. Free RAM and run /load or send a message to retry.",
+                            );
+                        }
                     }
                     KeyCode::Enter => {
                         self.modal = None;
-                        match selected {
-                            0 => self.trigger_lease_acquire(false, false),
-                            1 => self.trigger_lease_acquire(true, false),
-                            _ => {
+                        match (for_vision, selected) {
+                            (true, 0) => self.retry_pending_vision_turn(false),
+                            (true, 1) => self.retry_pending_vision_turn(true),
+                            (true, _) => {
+                                self.pending_turn_payload = None;
+                                self.notice(
+                                    NoticeLevel::Warning,
+                                    "Vision load cancelled. Free RAM and resend to process images.",
+                                );
+                            }
+                            (false, 0) => self.trigger_lease_acquire(false, false),
+                            (false, 1) => self.trigger_lease_acquire(true, false),
+                            (false, _) => {
                                 self.pending_prompt_after_load = false;
                                 self.notice(
                                     NoticeLevel::Warning,
@@ -1447,7 +1556,7 @@ impl TuiRuntime {
                 KeyCode::Char('c') => {
                     if self.streaming.active || self.tool_running {
                         if let Some(ab) = &self.active_abort {
-                            ab.store(true, Ordering::Relaxed);
+                            ab.cancel();
                         }
                     } else if !self.input.is_empty() {
                         self.input.clear();
@@ -1479,9 +1588,10 @@ impl TuiRuntime {
         match key.code {
             KeyCode::Esc => {
                 if (self.streaming.active || self.tool_running)
-                    && let Some(ab) = &self.active_abort {
-                        ab.store(true, Ordering::Relaxed);
-                    }
+                    && let Some(ab) = &self.active_abort
+                {
+                    ab.cancel();
+                }
             }
             KeyCode::PageUp => {
                 self.scroll.page_up();
@@ -1594,6 +1704,7 @@ impl TuiRuntime {
 
     fn handle_app_event(&mut self, ev: AppEvent) -> bool {
         match ev {
+            AppEvent::Terminal(_) | AppEvent::TerminalClosed | AppEvent::SignalQuit => false,
             AppEvent::Progress(p) => {
                 self.engine_loaded = p.loaded;
                 self.load_progress = p.progress;
@@ -1622,9 +1733,15 @@ impl TuiRuntime {
                             self.trigger_prefix_warmup();
                         }
                     }
-                    Err(LeaseError::InsufficientMemory { check, .. }) => {
+                    Err(LeaseError::InsufficientMemory {
+                        check, for_vision, ..
+                    }) => {
                         self.load_progress.state = "idle".to_string();
-                        self.modal = Some(ActiveModal::LowRam { check, selected: 0 });
+                        self.modal = Some(ActiveModal::LowRam {
+                            check,
+                            for_vision,
+                            selected: 0,
+                        });
                     }
                     Err(err) => {
                         self.load_progress.state = "error".to_string();
@@ -1660,7 +1777,7 @@ impl TuiRuntime {
                 let was_aborted = self
                     .active_abort
                     .as_ref()
-                    .map(|a| a.load(Ordering::Relaxed))
+                    .map(CancelToken::is_cancelled)
                     .unwrap_or(false);
                 if was_aborted || !self.streaming.active {
                     self.streaming = StreamingView::default();
@@ -1669,11 +1786,8 @@ impl TuiRuntime {
                 }
                 let prev = if resumable { Some(rid.as_str()) } else { None };
                 let payload = self.session.build_request_payload(prev);
-                let abort = self
-                    .active_abort
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                self.spawn_turn_stream(payload, abort);
+                let cancel = self.active_abort.clone().unwrap_or_default();
+                self.spawn_turn_stream(payload, cancel);
                 false
             }
             AppEvent::TurnStream(sev) => {
@@ -1710,6 +1824,14 @@ impl TuiRuntime {
                             .unwrap_or("incomplete")
                             .to_string();
                     }
+                    ResponseStreamEvent::InsufficientVisionMemory(check) => {
+                        self.cur_stop_reason = "vision_ram".to_string();
+                        self.modal = Some(ActiveModal::LowRam {
+                            check,
+                            for_vision: true,
+                            selected: 0,
+                        });
+                    }
                     ResponseStreamEvent::Error(e) => {
                         self.cur_stop_reason = "error".to_string();
                         self.notice(NoticeLevel::Error, e);
@@ -1721,11 +1843,31 @@ impl TuiRuntime {
                 self.streaming = StreamingView::default();
                 self.active_abort = None;
                 match err {
-                    LeaseError::InsufficientMemory { check, .. } => {
+                    LeaseError::InsufficientMemory {
+                        check,
+                        for_vision: true,
+                        ..
+                    } => {
+                        self.modal = Some(ActiveModal::LowRam {
+                            check,
+                            for_vision: true,
+                            selected: 0,
+                        });
+                    }
+                    LeaseError::InsufficientMemory {
+                        check,
+                        for_vision: false,
+                        ..
+                    } => {
                         self.pending_prompt_after_load = true;
-                        self.modal = Some(ActiveModal::LowRam { check, selected: 0 });
+                        self.modal = Some(ActiveModal::LowRam {
+                            check,
+                            for_vision: false,
+                            selected: 0,
+                        });
                     }
                     other => {
+                        self.pending_turn_payload = None;
                         self.notice(NoticeLevel::Error, other.to_string());
                     }
                 }
@@ -1735,10 +1877,18 @@ impl TuiRuntime {
                 let was_aborted = self
                     .active_abort
                     .as_ref()
-                    .map(|a| a.load(Ordering::Relaxed))
+                    .map(CancelToken::is_cancelled)
                     .unwrap_or(false);
                 self.active_abort = None;
                 self.streaming.active = false;
+
+                if self.cur_stop_reason == "vision_ram" {
+                    self.streaming.reasoning.clear();
+                    self.streaming.text.clear();
+                    self.cur_tool_calls.clear();
+                    return true;
+                }
+                self.pending_turn_payload = None;
 
                 let reasoning = std::mem::take(&mut self.streaming.reasoning);
                 let text = std::mem::take(&mut self.streaming.text);
@@ -1790,7 +1940,7 @@ impl TuiRuntime {
                 let was_aborted = self
                     .active_abort
                     .as_ref()
-                    .map(|a| a.load(Ordering::Relaxed))
+                    .map(CancelToken::is_cancelled)
                     .unwrap_or(false);
                 self.tool_running = false;
                 self.streaming.active = false;
@@ -1830,6 +1980,7 @@ impl TuiRuntime {
             AppEvent::CompactionFinished(res) => {
                 self.streaming.active = false;
                 self.streaming.active_tool = None;
+                self.active_abort = None;
                 match res {
                     Ok((summary, file_tags)) => {
                         let full = format!("{}{}", summary.trim(), file_tags);
@@ -1916,30 +2067,30 @@ impl TuiRuntime {
     }
 }
 
-async fn probe_session_cached(client: &DaemonClient, session: &SavedSession) -> bool {
+fn probe_session_cached(client: &DaemonClient, session: &SavedSession) -> bool {
     match session.latest_response_id.as_deref() {
-        Some(rid) if !rid.is_empty() => client.head_response_resumable(rid).await,
+        Some(rid) if !rid.is_empty() => client.head_response_resumable(rid),
         _ => false,
     }
 }
 
-async fn probe_sessions_cached(client: &DaemonClient, sessions: &[SavedSession]) -> Vec<bool> {
-    let mut handles = Vec::with_capacity(sessions.len());
-    for s in sessions {
-        let c = client.clone();
-        let rid = s.latest_response_id.clone();
-        handles.push(tokio::spawn(async move {
-            match rid.as_deref() {
-                Some(id) if !id.is_empty() => c.head_response_resumable(id).await,
-                _ => false,
-            }
-        }));
-    }
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        out.push(h.await.unwrap_or(false));
-    }
-    out
+fn probe_sessions_cached(client: &DaemonClient, sessions: &[SavedSession]) -> Vec<bool> {
+    thread::scope(|scope| {
+        let handles: Vec<_> = sessions
+            .iter()
+            .map(|s| {
+                let rid = s.latest_response_id.as_deref();
+                scope.spawn(move || match rid {
+                    Some(id) if !id.is_empty() => client.head_response_resumable(id),
+                    _ => false,
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(false))
+            .collect()
+    })
 }
 
 fn shorten_home_path(path: &str) -> String {
@@ -2003,19 +2154,19 @@ fn format_resume_notice(
     lines.join("\n")
 }
 
-pub async fn run_tui(args: ChatArgs) -> Result<(), String> {
-    run_tui_with_session(args, None).await
+pub fn run_tui(args: ChatArgs) -> Result<(), String> {
+    run_tui_with_session(args, None)
 }
 
-pub async fn run_resume(args: ResumeArgs) -> Result<(), String> {
+pub fn run_resume(args: ResumeArgs) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
     let sessions_dir = default_sessions_dir();
     let client = DaemonClient::new(&args.chat.url)?;
 
     if let Some(ref id) = args.session {
         let saved = load_session(&sessions_dir, id)?;
-        let cached = probe_session_cached(&client, &saved).await;
-        return run_tui_with_session(args.chat, Some((saved, Some(cached)))).await;
+        let cached = probe_session_cached(&client, &saved);
+        return run_tui_with_session(args.chat, Some((saved, Some(cached))));
     }
 
     let cwd_filter = if args.all { None } else { Some(cwd.as_path()) };
@@ -2033,12 +2184,12 @@ pub async fn run_resume(args: ResumeArgs) -> Result<(), String> {
 
     if args.last {
         let saved = sessions.into_iter().next().unwrap();
-        let cached = probe_session_cached(&client, &saved).await;
-        return run_tui_with_session(args.chat, Some((saved, Some(cached)))).await;
+        let cached = probe_session_cached(&client, &saved);
+        return run_tui_with_session(args.chat, Some((saved, Some(cached))));
     }
 
     let shown: Vec<SavedSession> = sessions.into_iter().take(20).collect();
-    let cached_flags = probe_sessions_cached(&client, &shown).await;
+    let cached_flags = probe_sessions_cached(&client, &shown);
     let now = now_unix_secs();
 
     if args.all {
@@ -2078,38 +2229,31 @@ pub async fn run_resume(args: ResumeArgs) -> Result<(), String> {
         (shown[num - 1].clone(), cached_flags[num - 1])
     } else {
         let saved = load_session(&sessions_dir, trimmed)?;
-        let c = probe_session_cached(&client, &saved).await;
+        let c = probe_session_cached(&client, &saved);
         (saved, c)
     };
 
-    run_tui_with_session(args.chat, Some((selected, Some(cached)))).await
+    run_tui_with_session(args.chat, Some((selected, Some(cached))))
 }
 
-pub async fn run_tui_with_session(
+pub fn run_tui_with_session(
     args: ChatArgs,
     initial_session: Option<(SavedSession, Option<bool>)>,
 ) -> Result<(), String> {
     if let Some(prompt_text) = args.print.clone() {
-        return run_headless_print(args, prompt_text).await;
+        return run_headless_print(args, prompt_text);
     }
 
     let cwd = std::env::current_dir().map_err(|e| format!("Failed to get cwd: {e}"))?;
     let sessions_dir = default_sessions_dir();
     let client = DaemonClient::new(&args.url)?;
 
-    let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppEvent>();
+    let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
 
     // Subscribe to daemon weight-loading progress SSE stream before acquiring lease
-    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<ProgressUpdateEvent>();
-    let prog_handle = client.spawn_progress_subscriber(prog_tx);
     let app_tx_prog = app_tx.clone();
-    let prog_fwd = tokio::spawn(async move {
-        while let Some(ev) = prog_rx.recv().await {
-            if app_tx_prog.send(AppEvent::Progress(ev)).is_err() {
-                break;
-            }
-        }
-    });
+    let prog_handle =
+        client.spawn_progress_subscriber_fn(move |ev| app_tx_prog.send(AppEvent::Progress(ev)).is_ok());
 
     let mut rt = TuiRuntime::new(
         args.clone(),
@@ -2118,6 +2262,7 @@ pub async fn run_tui_with_session(
         app_tx.clone(),
         sessions_dir,
         initial_session,
+        true,
     );
 
     // Eagerly acquire lease on session start (renders progress bar smoothly!)
@@ -2154,28 +2299,94 @@ pub async fn run_tui_with_session(
         .clear()
         .map_err(|e| format!("Failed to clear terminal: {e}"))?;
 
-    let mut term_events = EventStream::new();
-    let mut ui_tick = tokio::time::interval(Duration::from_millis(80));
-    ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut hb_tick = tokio::time::interval(Duration::from_millis(args.heartbeat_ms.max(2000)));
-    hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Dedicated blocking terminal input reader thread (0 idle wakeups)
+    let term_stop = Arc::new(AtomicBool::new(false));
+    let term_stop_bg = Arc::clone(&term_stop);
+    let term_tx = app_tx.clone();
+    let _ = thread::Builder::new()
+        .name("chardx-term-input".to_string())
+        .spawn(move || {
+            loop {
+                if term_stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                match crossterm::event::read() {
+                    Ok(ev) => {
+                        if term_tx.send(AppEvent::Terminal(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = term_tx.send(AppEvent::TerminalClosed);
+                        break;
+                    }
+                }
+            }
+        });
 
+    // SIGTERM / SIGINT handler waking the event loop immediately
+    let sig_flag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let _sig_guard = {
+        let sig_tx = app_tx.clone();
+        crate::http_lite::SignalShutdownGuard::install(
+            Arc::clone(&sig_flag),
+            Some(Box::new(move |_| {
+                let _ = sig_tx.send(AppEvent::SignalQuit);
+            })),
+        )
+        .ok()
+    };
 
-    let mut dirty_draw = true;
     let frame_interval = Duration::from_millis(33);
+    let spinner_interval = Duration::from_millis(80);
+    let hb_interval = Duration::from_millis(args.heartbeat_ms.max(2000));
+    let mut next_hb = Instant::now() + hb_interval;
+    let hb_in_flight = Arc::new(AtomicBool::new(false));
+    let mut next_spinner: Option<Instant> = None;
+    let mut deferred_deadline: Option<Instant> = None;
+    let mut dirty_draw = true;
     let mut last_draw = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
-    let deferred_sleep = tokio::time::sleep(Duration::from_secs(3600));
-    tokio::pin!(deferred_sleep);
-    let mut deferred_armed = false;
 
-    let loop_res: Result<(), String> = async {
+    let handle_event = |rt: &mut TuiRuntime,
+                            ev: AppEvent,
+                            dirty_draw: &mut bool,
+                            deferred_deadline: &mut Option<Instant>,
+                            last_draw: Instant| {
+        match ev {
+            AppEvent::Terminal(Event::Key(key)) => {
+                rt.handle_key(key);
+                *dirty_draw = true;
+            }
+            AppEvent::Terminal(Event::Paste(data)) => {
+                rt.handle_paste(&data);
+                *dirty_draw = true;
+            }
+            AppEvent::Terminal(Event::Resize(_, _)) => {
+                *dirty_draw = true;
+            }
+            AppEvent::Terminal(_) => {}
+            AppEvent::TerminalClosed | AppEvent::SignalQuit => {
+                rt.should_quit = true;
+            }
+            other => {
+                let immediate = !is_throttlable_app_event(&other);
+                if rt.handle_app_event(other) {
+                    if immediate || last_draw.elapsed() >= frame_interval {
+                        *dirty_draw = true;
+                    } else if deferred_deadline.is_none() {
+                        *deferred_deadline = Some(last_draw + frame_interval);
+                    }
+                }
+            }
+        }
+    };
+
+    let loop_res: Result<(), String> = (|| {
         loop {
-            if rt.should_quit {
+            if rt.should_quit || sig_flag.load(Ordering::Acquire) {
                 break;
             }
 
@@ -2210,98 +2421,113 @@ pub async fn run_tui_with_session(
                     .map_err(|e| format!("Terminal draw error: {e}"))?;
                 rt.apply_render_outcome(outcome);
                 dirty_draw = false;
-                deferred_armed = false;
+                deferred_deadline = None;
                 last_draw = Instant::now();
             }
 
             let animate = rt.streaming.active || rt.load_progress.state == "loading";
+            if animate {
+                if next_spinner.is_none() {
+                    next_spinner = Some(Instant::now() + spinner_interval);
+                }
+            } else {
+                next_spinner = None;
+            }
 
-            tokio::select! {
-                Some(ev) = app_rx.recv() => {
-                    let mut immediate = !is_throttlable_app_event(&ev);
-                    let mut changed = rt.handle_app_event(ev);
-                    for _ in 0..256 {
-                        match app_rx.try_recv() {
-                            Ok(next_ev) => {
-                                if !is_throttlable_app_event(&next_ev) {
-                                    immediate = true;
-                                }
-                                changed |= rt.handle_app_event(next_ev);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if changed {
-                        if immediate || last_draw.elapsed() >= frame_interval {
-                            dirty_draw = true;
-                        } else if !deferred_armed {
-                            let rem = frame_interval.saturating_sub(last_draw.elapsed());
-                            deferred_sleep.as_mut().reset(tokio::time::Instant::now() + rem);
-                            deferred_armed = true;
-                        }
+            let mut next_wake: Option<Instant> = None;
+            if rt.lease_held && lease_enabled() {
+                next_wake = Some(next_hb);
+            }
+            if let Some(d) = deferred_deadline {
+                next_wake = Some(next_wake.map_or(d, |w| w.min(d)));
+            }
+            if let Some(s) = next_spinner {
+                next_wake = Some(next_wake.map_or(s, |w| w.min(s)));
+            }
+
+            let received = match next_wake {
+                Some(wake) => {
+                    let timeout = wake.saturating_duration_since(Instant::now());
+                    match app_rx.recv_timeout(timeout) {
+                        Ok(ev) => Some(ev),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                maybe_term = term_events.next() => {
-                    match maybe_term {
-                        Some(Ok(Event::Key(key))) => {
-                            rt.handle_key(key);
-                            dirty_draw = true;
-                        }
-                        Some(Ok(Event::Paste(data))) => {
-                            rt.handle_paste(&data);
-                            dirty_draw = true;
-                        }
-                        Some(Ok(Event::Resize(_, _))) => {
-                            dirty_draw = true;
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) | None => break,
+                None => match app_rx.recv() {
+                    Ok(ev) => Some(ev),
+                    Err(_) => break,
+                },
+            };
+
+            if let Some(first_ev) = received {
+                handle_event(
+                    &mut rt,
+                    first_ev,
+                    &mut dirty_draw,
+                    &mut deferred_deadline,
+                    last_draw,
+                );
+                for _ in 0..256 {
+                    if rt.should_quit {
+                        break;
+                    }
+                    match app_rx.try_recv() {
+                        Ok(next_ev) => handle_event(
+                            &mut rt,
+                            next_ev,
+                            &mut dirty_draw,
+                            &mut deferred_deadline,
+                            last_draw,
+                        ),
+                        Err(_) => break,
                     }
                 }
-                _ = &mut deferred_sleep, if deferred_armed => {
-                    deferred_armed = false;
-                    dirty_draw = true;
-                }
-                _ = ui_tick.tick(), if animate => {
-                    rt.tick = rt.tick.wrapping_add(1);
-                    dirty_draw = true;
-                }
-                _ = hb_tick.tick() => {
-                    if rt.lease_held && lease_enabled() {
-                        let c = rt.client.clone();
-                        let cid = rt.client_id.clone();
-                        let ttl = rt.args.lease_ttl_s;
-                        let tx = rt.tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(st) = c.acquire_lease(&cid, ttl, false, false, Duration::from_secs(3)).await {
+            }
+
+            let now = Instant::now();
+            if deferred_deadline.is_some_and(|d| now >= d) {
+                deferred_deadline = None;
+                dirty_draw = true;
+            }
+            if animate && next_spinner.is_some_and(|s| now >= s) {
+                rt.tick = rt.tick.wrapping_add(1);
+                next_spinner = Some(now + spinner_interval);
+                dirty_draw = true;
+            }
+            if now >= next_hb {
+                next_hb = now + hb_interval;
+                if rt.lease_held
+                    && lease_enabled()
+                    && !hb_in_flight.swap(true, Ordering::AcqRel)
+                {
+                    let c = rt.client.clone();
+                    let cid = rt.client_id.clone();
+                    let ttl = rt.args.lease_ttl_s;
+                    let tx = rt.tx.clone();
+                    let flag = Arc::clone(&hb_in_flight);
+                    let _ = thread::Builder::new()
+                        .name("chardx-tui-hb".to_string())
+                        .spawn(move || {
+                            if let Ok(st) =
+                                c.acquire_lease(&cid, ttl, false, false, Duration::from_secs(3))
+                            {
                                 let _ = tx.send(AppEvent::HeartbeatStatus(st.loaded));
                             }
+                            flag.store(false, Ordering::Release);
                         });
-                    }
-                }
-                _ = async {
-                    #[cfg(unix)]
-                    {
-                        if let Some(ref mut s) = sigterm {
-                            s.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    rt.should_quit = true;
                 }
             }
         }
         Ok(())
-    }
-    .await;
+    })();
 
-    // Persist any unsaved session state on exit (with fsync) and restore terminal + release lease.
+    // Persist any unsaved session state on exit (with fsync), abort any active turn/tool,
+    // and restore terminal + release lease.
+    if let Some(ab) = rt.active_abort.take() {
+        ab.cancel();
+    }
+    term_stop.store(true, Ordering::Release);
     rt.persist_session_sync(true);
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -2312,10 +2538,9 @@ pub async fn run_tui_with_session(
     );
     let _ = terminal.show_cursor();
 
-    prog_handle.abort();
-    prog_fwd.abort();
+    prog_handle.stop();
     if rt.lease_held && lease_enabled() {
-        let _ = rt.client.release_lease(&rt.client_id).await;
+        let _ = rt.client.release_lease(&rt.client_id);
     }
 
     loop_res
@@ -2340,7 +2565,7 @@ mod tests {
             heartbeat_ms: 20000,
         };
         let client = DaemonClient::new(&args.url).unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::channel();
         TuiRuntime::new(
             args,
             PathBuf::from("."),
@@ -2348,6 +2573,7 @@ mod tests {
             tx,
             PathBuf::from("/tmp/chardx-test-unused"),
             None,
+            false,
         )
     }
 
@@ -2421,8 +2647,16 @@ mod tests {
             heartbeat_ms: 20000,
         };
         let client = DaemonClient::new(&args.url).unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let mut rt = TuiRuntime::new(args, cwd.clone(), client, tx, sessions_dir.clone(), None);
+        let (tx, _rx) = mpsc::channel();
+        let mut rt = TuiRuntime::new(
+            args,
+            cwd.clone(),
+            client,
+            tx,
+            sessions_dir.clone(),
+            None,
+            false,
+        );
 
         // Create and save a session via TurnStreamEnded
         rt.session.entries.push(SessionEntry::User {
@@ -2564,8 +2798,8 @@ mod tests {
         )));
     }
 
-    #[tokio::test]
-    async fn parallel_read_only_batch_preserves_exact_call_id_order() {
+    #[test]
+    fn parallel_read_only_batch_preserves_exact_call_id_order() {
         let tmp = crate::util::TestTempDir::new().unwrap();
         std::fs::write(tmp.path().join("a.txt"), "ALPHA_CONTENT\n").unwrap();
         std::fs::write(tmp.path().join("b.txt"), "BETA_CONTENT\n").unwrap();
@@ -2607,12 +2841,69 @@ mod tests {
             false,
             false,
             None,
-        )
-        .await;
+        );
         let ids: Vec<&str> = results.iter().map(|r| r.call_id.as_str()).collect();
         assert_eq!(ids, vec!["call_a", "call_bad", "call_b"]);
         assert!(!results[0].is_error && results[0].display_text.contains("ALPHA_CONTENT"));
         assert!(results[1].is_error);
         assert!(!results[2].is_error && results[2].display_text.contains("BETA_CONTENT"));
+    }
+
+    #[test]
+    fn vision_low_ram_modal_retries_exact_request_with_force_vision_true() {
+        let mut rt = test_runtime();
+        let orig_payload = serde_json::json!({
+            "model": "qwen4-35b-a3b-compact",
+            "previous_response_id": "resp_prev_1",
+            "input": [{"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}],
+            "stream": true
+        });
+        rt.pending_turn_payload = Some(orig_payload.clone());
+
+        let check = crate::manager::MemoryCheck {
+            mem_total_mib: 27698,
+            mem_available_mib: 900,
+            swap_free_mib: 0,
+            required_mib: 892,
+            headroom_mib: 512,
+            threshold_mib: 1404,
+            shortfall_mib: 504,
+            ok: false,
+        };
+        rt.handle_app_event(AppEvent::TurnStreamFailed(LeaseError::InsufficientMemory {
+            check: check.clone(),
+            message: "low vision ram".into(),
+            for_vision: true,
+        }));
+        assert!(matches!(
+            rt.modal,
+            Some(ActiveModal::LowRam {
+                for_vision: true,
+                selected: 0,
+                ..
+            })
+        ));
+
+        // Option 1 (Retry) keeps force_vision unset
+        rt.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(rt.modal.is_none());
+        assert!(rt.streaming.active);
+        let retried_normal = rt.pending_turn_payload.as_ref().unwrap();
+        assert_eq!(retried_normal["previous_response_id"], "resp_prev_1");
+        assert!(retried_normal.get("force_vision").is_none());
+
+        // Trigger Vision 507 again, select Down -> Enter ("Load Vision anyway")
+        rt.handle_app_event(AppEvent::TurnStreamFailed(LeaseError::InsufficientMemory {
+            check,
+            message: "low vision ram".into(),
+            for_vision: true,
+        }));
+        rt.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        rt.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(rt.modal.is_none());
+        assert!(rt.streaming.active);
+        let retried_forced = rt.pending_turn_payload.as_ref().unwrap();
+        assert_eq!(retried_forced["previous_response_id"], "resp_prev_1");
+        assert_eq!(retried_forced["force_vision"], serde_json::json!(true));
     }
 }

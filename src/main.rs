@@ -1,18 +1,20 @@
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use log::{Level, LevelFilter, Metadata, Record, info};
-use tokio::net::TcpListener;
 
 use chardx::config::{Cli, Commands, DaemonArgs};
 use chardx::downloader::run_download_weights;
 use chardx::engine::{EngineClient, EngineLaunchConfig};
+use chardx::http_lite::{ServerConfig, serve_blocking};
 use chardx::manager::{EngineManager, EngineManagerOptions};
 use chardx::responses_api::{HarnessConfig, ResponsesService};
-use chardx::server::build_router;
+use chardx::server::build_handler;
 use chardx::state_store::StateStore;
 use chardx::tokenizer::Qwen4Tokenizer;
 
@@ -59,7 +61,7 @@ fn init_logger(level_str: &str) {
     log::set_max_level(max_level);
 }
 
-async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
+fn run_daemon(args: DaemonArgs) -> Result<(), String> {
     init_logger(&args.log_level);
 
     info!(
@@ -144,41 +146,30 @@ async fn run_daemon(args: DaemonArgs) -> Result<(), String> {
         harness_cfg,
     );
 
-    let app = build_router(service);
+    let handler = build_handler(service);
     let addr = format!("{}:{}", args.host, args.port);
-    let listener = TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    let listener = TcpListener::bind(&addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
 
     info!(
         "Listening on http://{addr}/v1/responses (cache={})",
         args.cache_dir.display()
     );
 
-    let shutdown_signal = async {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        #[cfg(unix)]
-        let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sig.recv().await;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let _sig_guard = chardx::http_lite::SignalShutdownGuard::install(
+        Arc::clone(&shutdown),
+        Some(Box::new(|sig| {
+            if sig == libc::SIGTERM {
+                info!("SIGTERM received, shutting down...");
+            } else {
+                info!("SIGINT received, shutting down...");
             }
-        };
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
+        })),
+    )
+    .ok();
 
-        tokio::select! {
-            _ = ctrl_c => info!("SIGINT received, shutting down..."),
-            _ = terminate => info!("SIGTERM received, shutting down..."),
-        }
-    };
-
-    let serve_res = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal)
-        .await;
+    let serve_res = serve_blocking(listener, handler, shutdown, ServerConfig::default());
 
     manager.shutdown();
     store.close();
@@ -197,8 +188,7 @@ fn invoked_as_basename() -> String {
         .to_string()
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let prog = invoked_as_basename();
     let res = if prog == "qwen4-harness" {
         let mut argv: Vec<String> = std::env::args().collect();
@@ -207,7 +197,7 @@ async fn main() {
         }
         let cli = Cli::parse_from(argv);
         match cli.command {
-            Some(Commands::Daemon(d)) => run_daemon(*d).await,
+            Some(Commands::Daemon(d)) => run_daemon(*d),
             _ => unreachable!(),
         }
     } else if prog == "qwen4-download-weights" {
@@ -217,17 +207,17 @@ async fn main() {
         }
         let cli = Cli::parse_from(argv);
         match cli.command {
-            Some(Commands::DownloadWeights(d)) => run_download_weights(d).await,
+            Some(Commands::DownloadWeights(d)) => run_download_weights(d),
             _ => unreachable!(),
         }
     } else {
         let cli = Cli::parse();
         match cli.command {
-            Some(Commands::Daemon(d)) => run_daemon(*d).await,
-            Some(Commands::DownloadWeights(d)) => run_download_weights(d).await,
-            Some(Commands::Chat(c)) => chardx::tui::run_tui(c).await,
-            Some(Commands::Resume(r)) => chardx::tui::run_resume(r).await,
-            None => chardx::tui::run_tui(cli.chat).await,
+            Some(Commands::Daemon(d)) => run_daemon(*d),
+            Some(Commands::DownloadWeights(d)) => run_download_weights(d),
+            Some(Commands::Chat(c)) => chardx::tui::run_tui(c),
+            Some(Commands::Resume(r)) => chardx::tui::run_resume(r),
+            None => chardx::tui::run_tui(cli.chat),
         }
     };
 

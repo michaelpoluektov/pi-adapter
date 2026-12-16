@@ -1,16 +1,15 @@
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::Arc;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 use crate::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_tail,
@@ -157,10 +156,30 @@ fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::kill(pid as i32, libc::SIGKILL);
     }
 }
 
-pub(crate) async fn run_command_captured(
+fn append_capped(dst: &mut Vec<u8>, chunk: &[u8], overflow: &AtomicBool) {
+    if dst.len().saturating_add(chunk.len()) > MAX_CAPTURE_BYTES {
+        overflow.store(true, Ordering::Relaxed);
+        if chunk.len() >= MAX_CAPTURE_BYTES {
+            dst.clear();
+            dst.extend_from_slice(&chunk[chunk.len() - MAX_CAPTURE_BYTES..]);
+            return;
+        }
+        let drop_n = dst
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(MAX_CAPTURE_BYTES)
+            .max(MAX_CAPTURE_BYTES / 4)
+            .min(dst.len());
+        dst.drain(..drop_n);
+    }
+    dst.extend_from_slice(chunk);
+}
+
+pub(crate) fn run_command_captured(
     mut cmd: Command,
     timeout_secs: Option<f64>,
     abort: Option<&Arc<AtomicBool>>,
@@ -175,18 +194,33 @@ pub(crate) async fn run_command_captured(
         cmd.process_group(0);
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let err_str = e.to_string();
-            return CapturedCommand {
-                result: ToolExecResult::err(format!("Failed to spawn {spawn_label}: {err_str}")),
-                raw_output: Vec::new(),
-                exit_code: None,
-                aborted: false,
-                timed_out: false,
-                spawn_error: Some(err_str),
-            };
+    let mut child = {
+        let mut attempt = 0u32;
+        loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        || e.raw_os_error() == Some(libc::ETXTBSY))
+                        && attempt < 8 =>
+                {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    return CapturedCommand {
+                        result: ToolExecResult::err(format!(
+                            "Failed to spawn {spawn_label}: {err_str}"
+                        )),
+                        raw_output: Vec::new(),
+                        exit_code: None,
+                        aborted: false,
+                        timed_out: false,
+                        spawn_error: Some(err_str),
+                    };
+                }
+            }
         }
     };
 
@@ -194,105 +228,176 @@ pub(crate) async fn run_command_captured(
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
 
-    let combined = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let combined = Arc::new(Mutex::new(Vec::<u8>::new()));
     let capture_overflowed = Arc::new(AtomicBool::new(false));
-    let append_capped = |dst: &mut Vec<u8>, chunk: &[u8], overflow: &AtomicBool| {
-        if dst.len().saturating_add(chunk.len()) > MAX_CAPTURE_BYTES {
-            overflow.store(true, Ordering::Relaxed);
-            if chunk.len() >= MAX_CAPTURE_BYTES {
-                dst.clear();
-                dst.extend_from_slice(&chunk[chunk.len() - MAX_CAPTURE_BYTES..]);
-                return;
-            }
-            let drop_n = dst
-                .len()
-                .saturating_add(chunk.len())
-                .saturating_sub(MAX_CAPTURE_BYTES)
-                .max(MAX_CAPTURE_BYTES / 4)
-                .min(dst.len());
-            dst.drain(..drop_n);
-        }
-        dst.extend_from_slice(chunk);
-    };
+    let readers_done = Arc::new((Mutex::new(0u8), Condvar::new()));
 
     let c1 = Arc::clone(&combined);
     let ov1 = Arc::clone(&capture_overflowed);
-    let t_out = tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut guard = c1.lock().await;
-                    append_capped(&mut guard, &buf[..n], &ov1);
+    let rd1 = Arc::clone(&readers_done);
+    let t_out = thread::Builder::new()
+        .name("chardx-cmd-stdout".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = c1.lock().unwrap_or_else(|e| e.into_inner());
+                        append_capped(&mut guard, &buf[..n], &ov1);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-        }
-    });
+            let (lock, cv) = &*rd1;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            cv.notify_all();
+        })
+        .ok();
+
     let c2 = Arc::clone(&combined);
     let ov2 = Arc::clone(&capture_overflowed);
-    let t_err = tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut guard = c2.lock().await;
-                    append_capped(&mut guard, &buf[..n], &ov2);
+    let rd2 = Arc::clone(&readers_done);
+    let t_err = thread::Builder::new()
+        .name("chardx-cmd-stderr".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = c2.lock().unwrap_or_else(|e| e.into_inner());
+                        append_capped(&mut guard, &buf[..n], &ov2);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-        }
-    });
+            let (lock, cv) = &*rd2;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *count += 1;
+            cv.notify_all();
+        })
+        .ok();
+
+    let wait_state: Arc<(Mutex<Option<std::io::Result<ExitStatus>>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    let ws_bg = Arc::clone(&wait_state);
+    let waiter = thread::Builder::new()
+        .name("chardx-cmd-wait".to_string())
+        .spawn(move || {
+            let res = child.wait();
+            let (lock, cv) = &*ws_bg;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(res);
+            cv.notify_all();
+        })
+        .ok();
 
     let t0 = Instant::now();
     let deadline = timeout_secs.map(|s| t0 + Duration::from_secs_f64(s));
     let mut timed_out = false;
     let mut aborted = false;
-    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut exit_status: Option<ExitStatus> = None;
 
-    let wait_deadline = async {
-        match deadline {
-            Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    let wait_abort = async {
-        match abort {
-            Some(ab) => loop {
-                if ab.load(Ordering::Relaxed) {
-                    return;
+    if waiter.is_some() {
+        let (lock, cv) = &*wait_state;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(res) = slot.take() {
+                if let Ok(st) = res {
+                    exit_status = Some(st);
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            },
-            None => std::future::pending::<()>().await,
+                break;
+            }
+            if abort.is_some_and(|ab| ab.load(Ordering::Acquire)) {
+                aborted = true;
+                break;
+            }
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                timed_out = true;
+                break;
+            }
+            let wait_for = match (deadline, abort.is_some()) {
+                (Some(dl), true) => dl
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(25)),
+                (Some(dl), false) => dl.saturating_duration_since(Instant::now()),
+                (None, true) => Duration::from_millis(25),
+                (None, false) => {
+                    slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            };
+            if wait_for.is_zero() {
+                continue;
+            }
+            let (next, _) = cv
+                .wait_timeout(slot, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = next;
         }
-    };
+    } else {
+        kill_process_group(pid);
+    }
 
-    tokio::select! {
-        res = child.wait() => {
-            if let Ok(st) = res {
-                exit_status = Some(st);
+    if timed_out || aborted {
+        kill_process_group(pid);
+        // Reap killed child promptly to avoid zombies
+        let reap_dl = Instant::now() + Duration::from_millis(500);
+        let (lock, cv) = &*wait_state;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while slot.is_none() {
+            let Some(rem) = reap_dl.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = cv.wait_timeout(slot, rem).unwrap_or_else(|e| e.into_inner());
+            slot = next;
+            if res.timed_out() {
+                break;
             }
         }
-        _ = wait_deadline => {
-            timed_out = true;
-            if let Some(p) = pid {
-                kill_process_group(p);
-            }
-            let _ = child.kill().await;
+        if slot.is_some()
+            && let Some(h) = waiter
+        {
+            let _ = h.join();
         }
-        _ = wait_abort => {
-            aborted = true;
-            if let Some(p) = pid {
-                kill_process_group(p);
+    } else if let Some(h) = waiter {
+        let _ = h.join();
+    }
+
+    // Wait up to 500ms for stdout/stderr reader threads to drain EOF after child exit
+    let expected_readers = u8::from(t_out.is_some()) + u8::from(t_err.is_some());
+    let reader_dl = Instant::now() + Duration::from_millis(500);
+    let both_done = {
+        let (lock, cv) = &*readers_done;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count < expected_readers {
+            let Some(rem) = reader_dl.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = cv.wait_timeout(count, rem).unwrap_or_else(|e| e.into_inner());
+            count = next;
+            if res.timed_out() {
+                break;
             }
-            let _ = child.kill().await;
+        }
+        *count >= expected_readers
+    };
+    if both_done {
+        if let Some(h) = t_out {
+            let _ = h.join();
+        }
+        if let Some(h) = t_err {
+            let _ = h.join();
         }
     }
 
-    let _ = tokio::time::timeout(Duration::from_millis(500), t_out).await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), t_err).await;
-    let mut raw = std::mem::take(&mut *combined.lock().await);
+    let raw = std::mem::take(&mut *combined.lock().unwrap_or_else(|e| e.into_inner()));
     let overflowed = capture_overflowed.load(Ordering::Relaxed);
     let raw_text = String::from_utf8_lossy(&raw);
     let trunc = truncate_tail(&raw_text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
@@ -316,17 +421,13 @@ pub(crate) async fn run_command_captured(
             0
         };
         drop(raw_text);
-        let (save_res, returned_raw) = tokio::task::spawn_blocking(move || {
-            let res = save_temp_output(&raw);
-            (res, raw)
-        })
-        .await
-        .unwrap_or_else(|e| (Err(e.to_string()), Vec::new()));
-        raw = returned_raw;
+        let save_res = save_temp_output(&raw);
         let full_output = match save_res {
             Ok(p) => {
                 if overflowed {
-                    format!("Recent 16MB tail saved to: {p} (earlier output exceeded 16MB capture cap)")
+                    format!(
+                        "Recent 16MB tail saved to: {p} (earlier output exceeded 16MB capture cap)"
+                    )
                 } else {
                     format!("Full output: {p}")
                 }
@@ -423,7 +524,7 @@ pub(crate) async fn run_command_captured(
     }
 }
 
-pub async fn execute(
+pub fn execute(
     args: &Value,
     cwd: &Path,
     session_env: &SessionToolEnv,
@@ -439,19 +540,17 @@ pub async fn execute(
     cmd.arg("-c").arg(&validated.command).current_dir(cwd);
     configure_bash_env(&mut cmd, session_env);
 
-    run_command_captured(cmd, validated.timeout_secs, abort, "bash")
-        .await
-        .result
+    run_command_captured(cmd, validated.timeout_secs, abort, "bash").result
 }
 
 /// User `!cmd` / `!!cmd` helper matching PI_SPEC Section 6.2 (strips ANSI/OSC + CR + expands tabs, supports abort).
-pub async fn run_user_bang_command(
+pub fn run_user_bang_command(
     command: &str,
     cwd: &Path,
     session_env: &SessionToolEnv,
     abort: Option<&Arc<AtomicBool>>,
 ) -> (String, Option<i32>, bool) {
-    let res = execute(&json!({ "command": command }), cwd, session_env, abort).await;
+    let res = execute(&json!({ "command": command }), cwd, session_env, abort);
     let raw = res.as_text();
     let cleaned = crate::util::sanitize_for_tui(&raw);
     let is_err = res.is_error;

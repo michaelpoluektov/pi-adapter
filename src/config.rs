@@ -408,7 +408,7 @@ Options:
       --checkpoint-interval <N>        Auto-checkpoint interval in tokens [default: 4096]
       --max-tool-output-tokens <N>     Max tokens per tool output (0 = unlimited) [default: 2048]
       --eager-load                     Load model weights immediately on startup
-      --ram-headroom-mib <MIB>         Required free RAM headroom in MiB [default: 1536]
+      --ram-headroom-mib <MIB>         Required free RAM headroom in MiB [default: 512]
       --required-ram-mib <MIB>         Override estimated model RAM footprint in MiB [default: 0]
       --lease-grace <SECS>             Seconds to keep weights loaded after last lease [default: 15.0]
       --idle-timeout <SECS>            Optional idle unload timeout in seconds (0 = disabled) [default: 0.0]
@@ -765,7 +765,7 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonArgs, CliError> {
     let mut checkpoint_interval: usize = 4096;
     let mut max_tool_output_tokens: usize = 2048;
     let mut eager_load = false;
-    let mut ram_headroom_mib: u64 = 1536;
+    let mut ram_headroom_mib: u64 = 512;
     let mut required_ram_mib: u64 = 0;
     let mut lease_grace: f64 = 15.0;
     let mut idle_timeout: f64 = 0.0;
@@ -1299,6 +1299,14 @@ mod tests {
         assert!((d.idle_timeout - 60.0).abs() < 1e-9);
         assert_eq!(d.extra_engine_arg, vec!["--foo", "--bar=1"]);
         assert_eq!(d.log_level, "DEBUG");
+
+        // Default RAM headroom floor is 512 MiB
+        let d_def = Cli::try_parse_from_with_env(
+            ["chardx", "daemon", "--model", "/m", "--tokenizer", "/t"],
+            no_env,
+        )
+        .unwrap();
+        assert!(matches!(d_def.command, Some(Commands::Daemon(d)) if d.ram_headroom_mib == 512));
 
         // Required args enforced
         assert!(Cli::try_parse_from_with_env(["chardx", "daemon", "--model", "/m"], no_env).is_err());
